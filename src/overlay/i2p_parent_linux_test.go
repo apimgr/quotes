@@ -68,11 +68,26 @@ func TestI2PChildExitsWhenServerProcessIsKilled(t *testing.T) {
 	parent.Process = nil
 	exitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(exitDeadline) {
-		err := syscall.Kill(childPID, 0)
-		if err == syscall.ESRCH {
+		if !processIsAlive(childPID) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("i2pd child %d survived server SIGKILL", childPID)
+}
+
+func processIsAlive(pid int) bool {
+	if err := syscall.Kill(pid, 0); err != nil {
+		return err != syscall.ESRCH
+	}
+	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return true
+	}
+	commandEnd := strings.LastIndex(string(stat), ") ")
+	if commandEnd < 0 || commandEnd+2 >= len(stat) {
+		return true
+	}
+	state := stat[commandEnd+2]
+	return state != 'Z' && state != 'X'
 }
