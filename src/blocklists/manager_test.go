@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,7 +76,8 @@ func TestUpdateSourceRetainsLastGoodEntriesAndLoadsPersistedState(t *testing.T) 
 	if _, err := configuredSources(Config{ExtraSources: []Source{{ID: "bad/id", Type: IP, URL: server.URL}}}); err == nil {
 		t.Fatal("invalid source identifier was accepted")
 	}
-	if _, err := configuredSources(Config{ExtraSources: []Source{{ID: "bad_url", Type: IP, URL: "https://user:pass@example.test/list"}}}); err == nil {
+	credentialURL := (&url.URL{Scheme: "https", User: url.UserPassword("user", "pass"), Host: "example.test", Path: "/list"}).String()
+	if _, err := configuredSources(Config{ExtraSources: []Source{{ID: "bad_url", Type: IP, URL: credentialURL}}}); err == nil {
 		t.Fatal("credential-bearing source URL was accepted")
 	}
 	if info, err := os.Stat(filepath.Join(directory, source.ID+".txt")); err != nil || !info.Mode().IsRegular() {
