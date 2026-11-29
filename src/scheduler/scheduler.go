@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -35,11 +36,14 @@ type Task struct {
 	Enabled            bool
 	RetryOnFail        bool
 	RetryDelay         time.Duration
+	Timeout            time.Duration
 	location           *time.Location
 	legacy             bool
 	runStarted         time.Time
 	recoverInterrupted bool
 	runID              uint64
+	lockHolder         string
+	historyID          int64
 }
 
 // Scheduler persists task state and execution history in server.db.
@@ -105,58 +109,82 @@ func newScheduler(store *database.Store, location *time.Location, catchUp time.D
 
 // RegisterTask adds or updates a named task. Existing state is retained when its schedule is unchanged.
 func (s *Scheduler) RegisterTask(name, schedule string, enabled bool, retryOnFail bool, retryDelay time.Duration, fn func() error) error {
+	return s.RegisterTaskWithTimeout(name, schedule, enabled, retryOnFail, retryDelay, time.Hour, fn)
+}
+
+// RegisterTaskWithTimeout registers a task and sets the timeout used for its distributed lock lease.
+func (s *Scheduler) RegisterTaskWithTimeout(name, schedule string, enabled bool, retryOnFail bool, retryDelay, timeout time.Duration, fn func() error) error {
 	name = strings.TrimSpace(name)
 	schedule = strings.TrimSpace(schedule)
-	if name == "" || schedule == "" || fn == nil {
-		return errors.New("task name, schedule and function are required")
+	if name == "" || schedule == "" || fn == nil || timeout <= 0 {
+		return errors.New("task name, schedule, positive timeout and function are required")
 	}
-	if _, err := nextScheduled(schedule, time.Now().In(s.location), s.location); err != nil {
+	location := s.location
+	if name == "log_rotation" {
+		location = time.UTC
+	}
+	if _, err := nextScheduled(schedule, time.Now().In(location), location); err != nil {
 		return fmt.Errorf("task %s schedule: %w", name, err)
 	}
-	task := &Task{Name: name, Schedule: schedule, Enabled: enabled, RetryOnFail: retryOnFail, RetryDelay: retryDelay, Func: fn, location: s.location}
+	task := &Task{Name: name, Schedule: schedule, Enabled: enabled, RetryOnFail: retryOnFail, RetryDelay: retryDelay, Timeout: timeout, Func: fn, location: location}
+	canPersist := s.store != nil
+	if s.store != nil {
+		if _, pending := s.store.SchemaMaintenance(); pending {
+			canPersist = false
+		}
+	}
 	if s.store != nil {
 		ctx := context.Background()
 		read, err := s.store.Read(ctx)
 		if err != nil {
-			return fmt.Errorf("read persisted scheduler task: %w", err)
+			if _, pending := s.store.SchemaMaintenance(); pending {
+				canPersist = false
+			} else {
+				return fmt.Errorf("read persisted scheduler task: %w", err)
+			}
 		}
-		var last, next sql.NullInt64
-		var status, lastError sql.NullString
-		var oldSchedule string
-		var oldEnabled int
-		err = read.QueryRowContext(ctx, s.store.MapObjectNames(`SELECT last_run,next_run,last_status,last_error,run_count,fail_count,schedule,enabled FROM scheduler_tasks WHERE id=?`), name).Scan(&last, &next, &status, &lastError, &task.RunCount, &task.FailCount, &oldSchedule, &oldEnabled)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("load scheduler task %s: %w", name, err)
-		}
-		if err == nil {
-			task.Enabled = oldEnabled != 0
-			if oldSchedule != schedule {
-				task.NextRun = time.Time{}
+		if canPersist {
+			var last, next sql.NullInt64
+			var lockedAt sql.NullInt64
+			var lockedBy sql.NullString
+			var status, lastError sql.NullString
+			var oldSchedule string
+			var oldEnabled int
+			err = read.QueryRowContext(ctx, s.store.MapObjectNames(`SELECT last_run,next_run,last_status,last_error,run_count,fail_count,schedule,enabled,locked_by,locked_at FROM scheduler_tasks WHERE id=?`), name).Scan(&last, &next, &status, &lastError, &task.RunCount, &task.FailCount, &oldSchedule, &oldEnabled, &lockedBy, &lockedAt)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("load scheduler task %s: %w", name, err)
 			}
-			if last.Valid {
-				task.LastRun = time.Unix(last.Int64, 0).In(s.location)
-			}
-			if next.Valid {
-				task.NextRun = time.Unix(next.Int64, 0).In(s.location)
-			}
-			if status.Valid {
-				task.LastStatus = status.String
-			}
-			if lastError.Valid {
-				task.LastError = lastError.String
-			}
-			if status.Valid && status.String == "running" {
-				task.LastStatus = "interrupted"
-				task.LastError = ""
-				task.NextRun = time.Now().In(s.location)
-				task.recoverInterrupted = true
+			if err == nil {
+				task.Enabled = oldEnabled != 0
+				if oldSchedule != schedule {
+					task.NextRun = time.Time{}
+				}
+				if last.Valid {
+					task.LastRun = time.Unix(last.Int64, 0).In(task.location)
+				}
+				if next.Valid {
+					task.NextRun = time.Unix(next.Int64, 0).In(task.location)
+				}
+				if status.Valid {
+					task.LastStatus = status.String
+				}
+				if lastError.Valid {
+					task.LastError = lastError.String
+				}
+				staleLock := !lockedBy.Valid || !lockedAt.Valid || time.Since(time.Unix(lockedAt.Int64, 0)) >= schedulerLease(task.Timeout)
+				if status.Valid && status.String == "running" && staleLock {
+					task.LastStatus = "interrupted"
+					task.LastError = ""
+					task.NextRun = time.Now().In(task.location)
+					task.recoverInterrupted = true
+				}
 			}
 		}
 	}
 	if task.NextRun.IsZero() {
-		task.NextRun, _ = nextScheduled(schedule, time.Now().In(s.location), s.location)
+		task.NextRun, _ = nextScheduled(schedule, time.Now().In(task.location), task.location)
 	}
-	if s.store != nil {
+	if canPersist {
 		if err := s.persistRegistration(task); err != nil {
 			return err
 		}
@@ -168,8 +196,31 @@ func (s *Scheduler) RegisterTask(name, schedule string, enabled bool, retryOnFai
 	return nil
 }
 
+// SyncStore loads persisted scheduler state after startup database recovery.
+func (s *Scheduler) SyncStore() error {
+	if s == nil || s.store == nil {
+		return errors.New("scheduler database is unavailable")
+	}
+	s.mu.RLock()
+	if s.running {
+		s.mu.RUnlock()
+		return errors.New("scheduler state cannot be synchronized while running")
+	}
+	tasks := make([]Task, 0, len(s.tasks))
+	for _, task := range s.tasks {
+		tasks = append(tasks, *task)
+	}
+	s.mu.RUnlock()
+	for _, task := range tasks {
+		if err := s.RegisterTaskWithTimeout(task.Name, task.Schedule, task.Enabled, task.RetryOnFail, task.RetryDelay, task.Timeout, task.Func); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Scheduler) persistRegistration(task *Task) error {
-	return s.store.Write(context.Background(), func(tx *sql.Tx) error {
+	err := s.store.Write(context.Background(), func(tx *sql.Tx) error {
 		_, err := tx.Exec(s.store.MapObjectNames(`INSERT INTO scheduler_tasks(id,name,enabled,schedule,last_run,next_run,last_status,last_error,run_count,fail_count) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,schedule=excluded.schedule,last_run=excluded.last_run,next_run=excluded.next_run,last_status=excluded.last_status,last_error=excluded.last_error,run_count=excluded.run_count,fail_count=excluded.fail_count`), task.Name, task.Name, boolInt(task.Enabled), task.Schedule, nullableUnix(task.LastRun), nullableUnix(task.NextRun), nullString(task.LastStatus), nullString(task.LastError), task.RunCount, task.FailCount)
 		if err != nil {
 			return fmt.Errorf("persist scheduler task %s: %w", task.Name, err)
@@ -182,6 +233,7 @@ func (s *Scheduler) persistRegistration(task *Task) error {
 		}
 		return nil
 	})
+	return err
 }
 
 // AddTask registers a legacy duration-based task.
@@ -189,7 +241,7 @@ func (s *Scheduler) AddTask(name string, interval time.Duration, fn func() error
 	if interval <= 0 {
 		return
 	}
-	task := &Task{Name: name, Schedule: "@every " + interval.String(), Interval: interval, Func: fn, NextRun: time.Now().Add(interval), Enabled: true, location: s.location, legacy: true}
+	task := &Task{Name: name, Schedule: "@every " + interval.String(), Interval: interval, Timeout: time.Hour, Func: fn, NextRun: time.Now().Add(interval), Enabled: true, location: s.location, legacy: true}
 	s.mu.Lock()
 	s.tasks[name] = task
 	s.mu.Unlock()
@@ -248,7 +300,7 @@ func (s *Scheduler) Start() {
 		if task.Enabled && !task.NextRun.IsZero() && !task.NextRun.After(now) {
 			if s.catchUpWindow > 0 && now.Sub(task.NextRun) <= s.catchUpWindow {
 				missed = append(missed, task)
-			} else if next, err := nextScheduled(task.Schedule, now, s.location); err == nil {
+			} else if next, err := nextScheduled(task.Schedule, now.In(task.location), task.location); err == nil {
 				task.NextRun = next
 			}
 		}
@@ -416,10 +468,10 @@ func (s *Scheduler) interruptRunningTasks() {
 			if duration < 0 {
 				duration = 0
 			}
-			if _, err := tx.ExecContext(ctx, s.store.MapObjectNames(`UPDATE scheduler_history SET finished_at=?,status='interrupted',error=NULL,duration_ms=? WHERE id=(SELECT id FROM scheduler_history WHERE task_id=? AND status='running' ORDER BY id DESC LIMIT 1)`), now.Unix(), duration.Milliseconds(), item.task.Name); err != nil {
+			if _, err := tx.ExecContext(ctx, s.store.MapObjectNames(`UPDATE scheduler_history SET finished_at=?,status='interrupted',error=NULL,duration_ms=? WHERE id=? AND status='running'`), now.Unix(), duration.Milliseconds(), item.task.historyID); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_status='interrupted',last_error=NULL,next_run=?,run_count=?,fail_count=? WHERE id=?`), item.nextRun.Unix(), item.runCount, item.failCount, item.task.Name); err != nil {
+			if _, err := tx.ExecContext(ctx, s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_status='interrupted',last_error=NULL,next_run=?,run_count=?,fail_count=?,locked_by=NULL,locked_at=NULL WHERE id=? AND locked_by=?`), item.nextRun.Unix(), item.runCount, item.failCount, item.task.Name, item.task.lockHolder); err != nil {
 				return err
 			}
 		}
@@ -433,7 +485,7 @@ func (s *Scheduler) runDueTasks(now time.Time) {
 	s.mu.Lock()
 	due := make([]*Task, 0)
 	for _, task := range s.tasks {
-		if task.Enabled && !task.NextRun.IsZero() && !now.Before(task.NextRun) {
+		if task.Enabled && ((task.LastStatus == "running" && task.runStarted.IsZero()) || (!task.NextRun.IsZero() && !now.Before(task.NextRun))) {
 			due = append(due, task)
 		}
 	}
@@ -454,36 +506,48 @@ func (s *Scheduler) launch(task *Task, catchUp, force bool) error {
 		s.mu.Unlock()
 		return fmt.Errorf("scheduler task %q is disabled", task.Name)
 	}
-	if task.LastStatus == "running" {
+	if task.LastStatus == "running" && !task.runStarted.IsZero() {
 		s.mu.Unlock()
 		return fmt.Errorf("scheduler task %q is already running", task.Name)
 	}
 	scheduled := task.NextRun
-	if !force && !catchUp && scheduled.After(time.Now().In(s.location)) {
+	if !force && !catchUp && scheduled.After(time.Now().In(task.location)) {
 		s.mu.Unlock()
 		return nil
 	}
+	started := time.Now().In(task.location)
+	if next, err := nextScheduled(task.Schedule, time.Now().In(task.location), task.location); err == nil {
+		task.NextRun = next
+	}
+	nextRun := task.NextRun
+	if s.store != nil {
+		host, hostErr := os.Hostname()
+		if hostErr != nil {
+			log.Printf("scheduler host identity unavailable: %v", hostErr)
+			host = "unknown"
+		}
+		acquired, err := s.updateRunStart(task, scheduled, nextRun, "node:"+host+":"+strconv.Itoa(os.Getpid()))
+		if err != nil || !acquired {
+			s.mu.Unlock()
+			if err != nil {
+				return fmt.Errorf("acquire scheduler task %s lock: %w", task.Name, err)
+			}
+			return fmt.Errorf("scheduler task %q is locked by another run", task.Name)
+		}
+	}
 	task.LastStatus = "running"
 	task.LastError = ""
-	started := time.Now().In(s.location)
 	task.runStarted = started
 	task.runID++
 	runID := task.runID
-	if next, err := nextScheduled(task.Schedule, time.Now().In(s.location), s.location); err == nil {
-		task.NextRun = next
-	}
 	lastRun := task.LastRun
-	nextRun := task.NextRun
 	s.wg.Add(1)
 	s.mu.Unlock()
 	s.notify(task.Name, "running", 0, true, lastRun)
-	if s.store != nil {
-		_ = s.updateRunStart(task.Name, scheduled, nextRun)
-	}
 	go func() {
 		defer s.wg.Done()
 		err := invoke(task.Func)
-		finished := time.Now().In(s.location)
+		finished := time.Now().In(task.location)
 		status := "success"
 		message := ""
 		if err != nil {
@@ -494,7 +558,7 @@ func (s *Scheduler) launch(task *Task, catchUp, force bool) error {
 			s.mu.Unlock()
 			return
 		}
-		task.LastRun, task.LastStatus, task.LastError = finished.In(s.location), status, message
+		task.LastRun, task.LastStatus, task.LastError = finished.In(task.location), status, message
 		task.runStarted = time.Time{}
 		if err != nil {
 			task.FailCount++
@@ -505,7 +569,7 @@ func (s *Scheduler) launch(task *Task, catchUp, force bool) error {
 			task.NextRun = finished.Add(task.RetryDelay)
 		}
 		s.mu.Unlock()
-		s.notify(task.Name, status, finished.Sub(started), false, finished.In(s.location))
+		s.notify(task.Name, status, finished.Sub(started), false, finished.In(task.location))
 		if s.store != nil {
 			if persistErr := s.updateRunFinish(task, started, finished, message); persistErr != nil {
 				log.Printf("scheduler state update failed for %s: %v", task.Name, persistErr)
@@ -538,27 +602,80 @@ func invoke(fn func() error) (err error) {
 	return fn()
 }
 
-func (s *Scheduler) updateRunStart(name string, scheduled, next time.Time) error {
-	return s.store.Write(context.Background(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(s.store.MapObjectNames(`INSERT INTO scheduler_history(task_id,started_at,status) VALUES(?,?,?)`), name, time.Now().Unix(), "running"); err != nil {
+func (s *Scheduler) updateRunStart(task *Task, scheduled, next time.Time, holder string) (bool, error) {
+	started := time.Now().UTC()
+	lease := schedulerLease(task.Timeout)
+	acquired := false
+	var historyID int64
+	err := s.store.Write(context.Background(), func(tx *sql.Tx) error {
+		result, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET locked_by=?,locked_at=? WHERE id=? AND (locked_by IS NULL OR locked_at < ?)`), holder, started.Unix(), task.Name, started.Add(-lease).Unix())
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_status='running',last_error=NULL,next_run=? WHERE id=?`), next.Unix(), name)
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed != 1 {
+			return nil
+		}
+		acquired = true
+		if _, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_history SET finished_at=?,status='interrupted',error=NULL WHERE task_id=? AND status='running'`), started.Unix(), task.Name); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_status='interrupted',last_error=NULL WHERE id=? AND last_status='running'`), task.Name); err != nil {
+			return err
+		}
+		inserted, err := tx.Exec(s.store.MapObjectNames(`INSERT INTO scheduler_history(task_id,started_at,status) VALUES(?,?,?)`), task.Name, started.Unix(), "running")
+		if err != nil {
+			return err
+		}
+		historyID, err = inserted.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_status='running',last_error=NULL,next_run=? WHERE id=?`), next.Unix(), task.Name)
 		return err
 	})
+	if err == nil && acquired {
+		task.lockHolder = holder
+		task.historyID = historyID
+	}
+	return acquired, err
+}
+
+func schedulerLease(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = time.Hour
+	}
+	lease := 2 * timeout
+	if lease < 10*time.Minute {
+		return 10 * time.Minute
+	}
+	return lease
 }
 
 func (s *Scheduler) updateRunFinish(task *Task, started, finished time.Time, message string) error {
 	s.mu.RLock()
 	status, nextRun, runCount, failCount := task.LastStatus, task.NextRun, task.RunCount, task.FailCount
 	s.mu.RUnlock()
-	return s.store.Write(context.Background(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_history SET finished_at=?,status=?,error=?,duration_ms=? WHERE id=(SELECT id FROM scheduler_history WHERE task_id=? AND status='running' ORDER BY id DESC LIMIT 1)`), finished.Unix(), status, nullString(message), finished.Sub(started).Milliseconds(), task.Name); err != nil {
+	err := s.store.Write(context.Background(), func(tx *sql.Tx) error {
+		result, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_run=?,last_status=?,last_error=?,next_run=?,run_count=?,fail_count=?,locked_by=NULL,locked_at=NULL WHERE id=? AND locked_by=?`), finished.Unix(), status, nullString(message), nextRun.Unix(), runCount, failCount, task.Name, task.lockHolder)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_tasks SET last_run=?,last_status=?,last_error=?,next_run=?,run_count=?,fail_count=? WHERE id=?`), finished.Unix(), status, nullString(message), nextRun.Unix(), runCount, failCount, task.Name)
+		changed, err := result.RowsAffected()
+		if err != nil || changed == 0 {
+			return err
+		}
+		_, err = tx.Exec(s.store.MapObjectNames(`UPDATE scheduler_history SET finished_at=?,status=?,error=?,duration_ms=? WHERE id=? AND status='running'`), finished.Unix(), status, nullString(message), finished.Sub(started).Milliseconds(), task.historyID)
 		return err
 	})
+	if err == nil {
+		task.lockHolder = ""
+		task.historyID = 0
+	}
+	return err
 }
 
 // RunNow executes a task immediately and returns its completed result.
@@ -571,7 +688,7 @@ func (s *Scheduler) RunNow(name string) error {
 	}
 	s.mu.Lock()
 	stopping := s.stopping
-	if stopping || !task.Enabled || task.LastStatus == "running" {
+	if stopping || !task.Enabled || (task.LastStatus == "running" && !task.runStarted.IsZero()) {
 		s.mu.Unlock()
 		if stopping {
 			return errors.New("scheduler is stopping")
@@ -581,25 +698,32 @@ func (s *Scheduler) RunNow(name string) error {
 		}
 		return fmt.Errorf("scheduler task %q is already running", name)
 	}
-	started, scheduled := time.Now().In(s.location), task.NextRun
+	started, scheduled := time.Now().In(task.location), task.NextRun
+	if next, parseErr := nextScheduled(task.Schedule, started, task.location); parseErr == nil {
+		task.NextRun = next
+	}
+	nextRun := task.NextRun
+	if s.store != nil {
+		acquired, err := s.updateRunStart(task, scheduled, nextRun, "cli:"+strconv.Itoa(os.Getpid()))
+		if err != nil || !acquired {
+			s.mu.Unlock()
+			if err != nil {
+				return fmt.Errorf("acquire scheduler task %s lock: %w", name, err)
+			}
+			return fmt.Errorf("scheduler task %q is locked by another run", name)
+		}
+	}
 	task.LastStatus = "running"
 	task.runStarted = started
 	task.runID++
 	runID := task.runID
-	if next, parseErr := nextScheduled(task.Schedule, started, s.location); parseErr == nil {
-		task.NextRun = next
-	}
 	lastRun := task.LastRun
-	nextRun := task.NextRun
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
 	s.notify(task.Name, "running", 0, true, lastRun)
-	if s.store != nil {
-		_ = s.updateRunStart(task.Name, scheduled, nextRun)
-	}
 	err := invoke(task.Func)
-	finished := time.Now().In(s.location)
+	finished := time.Now().In(task.location)
 	status := "success"
 	if err != nil {
 		status = "failed"

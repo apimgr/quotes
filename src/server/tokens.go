@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 )
 
 const ownerCookieName = "quotes_owner_token_qwhzkfta"
+const ownerCookieLegacyName = ""
 const tokenViewCookieName = "quotes_token_view"
 
 func tokenPageHandler(service *owners.Service) http.HandlerFunc {
@@ -100,10 +102,39 @@ func ownerFromCookie(r *http.Request, service *owners.Service) (owners.Credentia
 }
 
 func ownerCookieRefresh(next http.Handler, service *owners.Service) http.Handler {
+	return ownerCookieRefreshWithLegacy(next, service, ownerCookieLegacyName)
+}
+
+func ownerCookieRefreshWithLegacy(next http.Handler, service *owners.Service, legacyName string) http.Handler {
+	var window owners.CookieMigrationWindow
+	windowReady := legacyName == ""
+	if legacyName != "" && service != nil {
+		var err error
+		window, err = service.EnsureCookieMigrationWindow(context.Background())
+		if err != nil {
+			log.Printf("owner cookie migration window unavailable: %v", err)
+		} else {
+			windowReady = true
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
+		}
+		_, err := r.Cookie(ownerCookieName)
+		if err != nil && legacyName != "" {
+			legacy, legacyErr := r.Cookie(legacyName)
+			if legacyErr == nil {
+				if windowReady && time.Now().UTC().Before(window.ExpiresAt) && service != nil {
+					credential, authErr := service.Validate(r.Context(), legacy.Value)
+					if authErr == nil && credential.Kind == "primary" {
+						r = r.Clone(r.Context())
+						r.AddCookie(&http.Cookie{Name: ownerCookieName, Value: legacy.Value})
+						setOwnerCookie(w, r, legacy.Value, service.CookieMaxAge())
+					}
+				}
+			}
 		}
 		cookie, err := r.Cookie(ownerCookieName)
 		if err == nil {
@@ -117,6 +148,17 @@ func ownerCookieRefresh(next http.Handler, service *owners.Service) http.Handler
 				} else {
 					_, authErr = service.Validate(r.Context(), cookie.Value)
 				}
+				if authErr != nil && legacyName != "" && windowReady && time.Now().UTC().Before(window.ExpiresAt) {
+					legacy, legacyErr := r.Cookie(legacyName)
+					if legacyErr == nil {
+						credential, validationErr := service.Validate(r.Context(), legacy.Value)
+						if validationErr == nil && credential.Kind == "primary" {
+							r = replaceRequestCookie(r, ownerCookieName, legacy.Value)
+							cookie, authErr = &http.Cookie{Name: ownerCookieName, Value: legacy.Value}, nil
+							setOwnerCookie(w, r, legacy.Value, service.CookieMaxAge())
+						}
+					}
+				}
 				if authErr != nil {
 					http.SetCookie(w, expiredCookie(ownerCookieName, r))
 				} else if managementRequest {
@@ -124,8 +166,26 @@ func ownerCookieRefresh(next http.Handler, service *owners.Service) http.Handler
 				}
 			}
 		}
+		if legacyName != "" {
+			if _, legacyErr := r.Cookie(legacyName); legacyErr == nil {
+				http.SetCookie(w, expiredCookie(legacyName, r))
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func replaceRequestCookie(r *http.Request, name, value string) *http.Request {
+	request := r.Clone(r.Context())
+	var cookies []string
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != name {
+			cookies = append(cookies, cookie.Name+"="+cookie.Value)
+		}
+	}
+	cookies = append(cookies, name+"="+value)
+	request.Header.Set("Cookie", strings.Join(cookies, "; "))
+	return request
 }
 
 func primaryBearer(r *http.Request, service *owners.Service) (owners.Credential, int) {
@@ -211,7 +271,7 @@ func setOwnerCookie(w http.ResponseWriter, r *http.Request, token string, maxAge
 
 func expiredCookie(name string, r *http.Request) *http.Cookie {
 	path := "/server/preferences/tokens"
-	if name == ownerCookieName {
+	if strings.Contains(name, "owner_token") {
 		path = "/"
 	}
 	return &http.Cookie{Name: name, Value: "", Path: path, MaxAge: -1, Expires: time.Unix(1, 0), Secure: requestScheme(r) == "https", HttpOnly: true, SameSite: http.SameSiteStrictMode}

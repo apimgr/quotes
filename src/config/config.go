@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apimgr/quotes/src/common/i18n"
 	"github.com/apimgr/quotes/src/paths"
@@ -169,12 +170,28 @@ type ServerConfig struct {
 	Scheduler      SchedulerConfig           `yaml:"scheduler"`
 	Logging        LoggingConfig             `yaml:"logs"`
 	RateLimit      RateLimitConfig           `yaml:"rate_limit"`
+	Maintenance    MaintenanceConfig         `yaml:"maintenance"`
 	I18N           I18NConfig                `yaml:"i18n"`
 	Database       DatabaseConfig            `yaml:"database"`
 	Cache          CacheConfig               `yaml:"cache"`
 	Security       ServerSecurityConfig      `yaml:"security"`
 	Token          string                    `yaml:"token"`
 	EncryptionKey  []byte                    `yaml:"-"`
+}
+
+type MaintenanceConfig struct {
+	SelfHealing SelfHealingConfig `yaml:"self_healing"`
+	Notify      MaintenanceNotifyConfig `yaml:"notify"`
+}
+
+type MaintenanceNotifyConfig struct {
+	OnEnter bool `yaml:"on_enter"`
+	OnExit  bool `yaml:"on_exit"`
+}
+
+type SelfHealingConfig struct {
+	RetryInterval string `yaml:"retry_interval"`
+	MaxAttempts   int    `yaml:"max_attempts"`
 }
 
 // CSRFConfig controls frontend-only double-submit validation.
@@ -589,6 +606,7 @@ type SchedulerTaskConfig struct {
 	Enabled     bool   `yaml:"enabled"`
 	RetryOnFail bool   `yaml:"retry_on_fail"`
 	RetryDelay  string `yaml:"retry_delay"`
+	Timeout     string `yaml:"timeout"`
 }
 
 // RateLimitBucketConfig controls one class of per-client sliding-window limits.
@@ -772,9 +790,13 @@ func DefaultConfig() *Config {
 				AuthFailures: RateLimitBucketConfig{Requests: 5, Window: 900},
 				GlobalBurst:  240,
 			},
-			I18N:     defaultI18NConfig(),
-			Database: DatabaseConfig{Driver: "sqlite", URL: filepath.Join(paths.GetDirectories().Database, "server.db")},
-			Cache:    CacheConfig{Type: "memory", Host: "localhost", Port: 6379, TLSSkipVerify: true, PoolSize: 10, MinIdle: 2, Timeout: "5s", Prefix: "quotes:", TTL: "1h"},
+			Maintenance: MaintenanceConfig{
+				SelfHealing: SelfHealingConfig{RetryInterval: "30s", MaxAttempts: 0},
+				Notify:      MaintenanceNotifyConfig{OnEnter: true, OnExit: true},
+			},
+			I18N:        defaultI18NConfig(),
+			Database:    DatabaseConfig{Driver: "sqlite", URL: filepath.Join(paths.GetDirectories().Database, "server.db")},
+			Cache:       CacheConfig{Type: "memory", Host: "localhost", Port: 6379, TLSSkipVerify: true, PoolSize: 10, MinIdle: 2, Timeout: "5s", Prefix: "quotes:", TTL: "1h"},
 		},
 		WebUI: WebUIConfig{
 			Theme:   "dark",
@@ -965,6 +987,12 @@ func Load(path string) (*Config, error) {
 		if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
 			return nil, err
 		}
+		if err := validateSchedulerTaskTimeouts(cfg); err != nil {
+			return nil, err
+		}
+		if err := validateMaintenanceConfig(cfg); err != nil {
+			return nil, err
+		}
 		cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
 		validateTrackingConfig(cfg)
 		validateI18NConfig(cfg)
@@ -1016,6 +1044,12 @@ func Load(path string) (*Config, error) {
 	if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
 		return nil, err
 	}
+	if err := validateSchedulerTaskTimeouts(cfg); err != nil {
+		return nil, err
+	}
+	if err := validateMaintenanceConfig(cfg); err != nil {
+		return nil, err
+	}
 	cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
 	validateTrackingConfig(cfg)
 	validateI18NConfig(cfg)
@@ -1038,6 +1072,39 @@ func validateRateLimitConfig(limits RateLimitConfig) error {
 		if item.window < 1 || item.window > 86400 {
 			return fmt.Errorf("server.rate_limit.%s.window must be an integer from 1 through 86400 seconds", item.name)
 		}
+	}
+	return nil
+}
+
+func validateSchedulerTaskTimeouts(cfg *Config) error {
+	for name, task := range cfg.Server.Scheduler.Tasks {
+		value := strings.TrimSpace(task.Timeout)
+		if value == "" {
+			value = "1h"
+		}
+		timeout, err := time.ParseDuration(value)
+		if err != nil || timeout <= 0 {
+			return fmt.Errorf("server.scheduler.tasks.%s.timeout must be a positive duration", name)
+		}
+		task.Timeout = value
+		cfg.Server.Scheduler.Tasks[name] = task
+	}
+	return nil
+}
+
+func validateMaintenanceConfig(cfg *Config) error {
+	settings := &cfg.Server.Maintenance.SelfHealing
+	if strings.TrimSpace(settings.RetryInterval) == "" {
+		settings.RetryInterval = "30s"
+	}
+	interval, err := time.ParseDuration(settings.RetryInterval)
+	if err != nil || interval <= 0 {
+		log.Printf("WARN invalid server.maintenance.self_healing.retry_interval; using 30s")
+		settings.RetryInterval = "30s"
+	}
+	if settings.MaxAttempts < 0 {
+		log.Printf("WARN invalid server.maintenance.self_healing.max_attempts; using 0")
+		settings.MaxAttempts = 0
 	}
 	return nil
 }
@@ -2191,6 +2258,7 @@ func formatServerSupplement(cfg *Config) string {
 	tor, _ := yaml.Marshal(cfg.Server.Tor)
 	i2p, _ := yaml.Marshal(cfg.Server.I2P)
 	scheduler, _ := yaml.Marshal(cfg.Server.Scheduler)
+	maintenance, _ := yaml.Marshal(cfg.Server.Maintenance)
 	notificationConfig := cfg.Server.Notifications
 	notificationConfig.Email.SMTP.Password = ""
 	notifications, _ := yaml.Marshal(notificationConfig)
@@ -2204,7 +2272,7 @@ func formatServerSupplement(cfg *Config) string {
 	pagesConfig := cfg.Server.Pages
 	pagesConfig.Contact.CaptchaSecretKey = ""
 	pages, _ := yaml.Marshal(pagesConfig)
-	return indentYAML(string(csrf), 2) + "  geoip:\n" + indentYAML(string(geo), 4) + "  tor:\n" + indentYAML(string(tor), 4) + "  i2p:\n" + indentYAML(string(i2p), 4) + "  scheduler:\n" + indentYAML(string(scheduler), 4) + "  notifications:\n" + indentYAML(string(notifications), 4) + "  contact:\n" + indentYAML(string(contactYAML), 4) + "  healthz:\n" + indentYAML(string(healthz), 4) + "  branding:\n" + indentYAML(string(branding), 4) + "  pages:\n" + indentYAML(string(pages), 4)
+	return indentYAML(string(csrf), 2) + "  geoip:\n" + indentYAML(string(geo), 4) + "  tor:\n" + indentYAML(string(tor), 4) + "  i2p:\n" + indentYAML(string(i2p), 4) + "  scheduler:\n" + indentYAML(string(scheduler), 4) + "  maintenance:\n" + indentYAML(string(maintenance), 4) + "  notifications:\n" + indentYAML(string(notifications), 4) + "  contact:\n" + indentYAML(string(contactYAML), 4) + "  healthz:\n" + indentYAML(string(healthz), 4) + "  branding:\n" + indentYAML(string(branding), 4) + "  pages:\n" + indentYAML(string(pages), 4)
 }
 
 func indentYAML(value string, spaces int) string {

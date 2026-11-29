@@ -4,10 +4,13 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	mathrand "math/rand"
 	"net"
@@ -31,13 +34,175 @@ const (
 )
 
 type Store struct {
+	connectionMu         sync.RWMutex
+	recoveryMu           sync.Mutex
 	write                *sql.DB
 	read                 *sql.DB
+	retired              []*sql.DB
+	reopen               func() (*Store, error)
 	remote               bool
 	generatedSecretNames []string
 	tokenIDColumn        string
 	rateLimitCleanupMu   sync.Mutex
 	rateLimitCleanupAt   time.Time
+	maintenanceMu        sync.RWMutex
+	maintenance          *SchemaMaintenance
+	maintenanceLogged    bool
+	retryInterval        time.Duration
+	maxAttempts          int
+}
+
+// SchemaMaintenance describes a migration that remains incomplete while the server stays available.
+type SchemaMaintenance struct {
+	Reason      string
+	Message     string
+	Since       time.Time
+	Attempts    int
+	LastAttempt time.Time
+	NextAttempt time.Time
+	Exhausted   bool
+}
+
+type schemaMigrationError struct {
+	table, statement string
+	err              error
+}
+
+func (e *schemaMigrationError) Error() string {
+	return fmt.Sprintf("schema migration table=%s statement=%q: %v", e.table, e.statement, e.err)
+}
+
+func (e *schemaMigrationError) Unwrap() error { return e.err }
+
+// SchemaMaintenance returns a safe snapshot of the current migration maintenance state.
+func (s *Store) SchemaMaintenance() (SchemaMaintenance, bool) {
+	if s == nil {
+		return SchemaMaintenance{}, false
+	}
+	s.maintenanceMu.RLock()
+	defer s.maintenanceMu.RUnlock()
+	if s.maintenance == nil {
+		return SchemaMaintenance{}, false
+	}
+	return *s.maintenance, true
+}
+
+func (s *Store) setSchemaMaintenance(err error) {
+	s.maintenanceMu.Lock()
+	interval := s.retryInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if s.maintenance == nil {
+		now := time.Now().UTC()
+		s.maintenance = &SchemaMaintenance{Reason: "database_migration", Message: "A database schema upgrade could not be completed. Check the server log and correct the reported data issue.", Since: now}
+	}
+	s.maintenance.Attempts++
+	s.maintenance.LastAttempt = time.Now().UTC()
+	s.maintenance.Exhausted = s.maxAttempts > 0 && s.maintenance.Attempts >= s.maxAttempts
+	if !s.maintenance.Exhausted {
+		s.maintenance.NextAttempt = s.maintenance.LastAttempt.Add(interval)
+	} else {
+		s.maintenance.NextAttempt = time.Time{}
+	}
+	if !s.maintenanceLogged {
+		var failure *schemaMigrationError
+		if errors.As(err, &failure) {
+			key := failure.table + "\x00" + failure.statement
+			if _, loaded := schemaMigrationErrorsLogged.LoadOrStore(key, struct{}{}); !loaded {
+				log.Printf("ERROR %v", err)
+			}
+		} else {
+			log.Printf("ERROR database schema migration failed")
+		}
+		s.maintenanceLogged = true
+	}
+	s.maintenanceMu.Unlock()
+	s.persistMaintenanceState()
+}
+
+// SetSelfHealingPolicy sets the schema/database retry pacing and attempt limit.
+func (s *Store) SetSelfHealingPolicy(interval time.Duration, maxAttempts int) {
+	if s == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	s.maintenanceMu.Lock()
+	s.retryInterval, s.maxAttempts = interval, maxAttempts
+	if s.maintenance != nil {
+		s.maintenance.Exhausted = maxAttempts > 0 && s.maintenance.Attempts >= maxAttempts
+		if s.maintenance.Exhausted {
+			s.maintenance.NextAttempt = time.Time{}
+		} else {
+			s.maintenance.NextAttempt = time.Now().UTC().Add(interval)
+		}
+	}
+	s.maintenanceMu.Unlock()
+}
+
+func (s *Store) setConnectionMaintenance() {
+	s.markConnectionMaintenance(true)
+}
+
+func (s *Store) markConnectionMaintenance(countAttempt bool) {
+	s.maintenanceMu.Lock()
+	interval := s.retryInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	now := time.Now().UTC()
+	if s.maintenance == nil {
+		s.maintenance = &SchemaMaintenance{Reason: "database_connection", Message: "The database is unavailable. Check the configured connection and server log.", Since: now}
+	}
+	if countAttempt {
+		s.maintenance.Attempts++
+		s.maintenance.LastAttempt = now
+	}
+	s.maintenance.Exhausted = s.maxAttempts > 0 && s.maintenance.Attempts >= s.maxAttempts
+	if !s.maintenance.Exhausted {
+		s.maintenance.NextAttempt = now.Add(interval)
+	} else {
+		s.maintenance.NextAttempt = time.Time{}
+	}
+	if !s.maintenanceLogged {
+		log.Printf("ERROR database connection failed; entering maintenance mode")
+		s.maintenanceLogged = true
+	}
+	s.maintenanceMu.Unlock()
+	s.persistMaintenanceState()
+}
+
+func (s *Store) clearSchemaMaintenance() {
+	s.maintenanceMu.Lock()
+	wasPending := s.maintenance != nil
+	s.maintenance = nil
+	s.maintenanceMu.Unlock()
+	if wasPending {
+		s.persistMaintenanceState()
+	}
+}
+
+func (s *Store) persistMaintenanceState() {
+	if s == nil {
+		return
+	}
+	info, pending := s.SchemaMaintenance()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = s.writeOnce(ctx, func(tx *sql.Tx) error {
+		if !pending {
+			_, err := tx.ExecContext(ctx, s.mapObjectNames(`DELETE FROM server_state WHERE key=?`), "maintenance_state")
+			return err
+		}
+		encoded, err := json.Marshal(info)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, s.mapObjectNames(`INSERT INTO server_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), "maintenance_state", string(encoded), time.Now().UTC().Format(time.RFC3339Nano))
+		return err
+	})
 }
 
 // TokenIDColumn returns the externally safe token identifier column selected by migration.
@@ -55,7 +220,9 @@ type Pool struct {
 	MaxIdleTime time.Duration
 }
 
-var databaseObjectNames = regexp.MustCompile(`\b(rate_limits|idx_rate_limits_window|audit_log|idx_audit_timestamp|idx_audit_category|idx_audit_actor_ip|idx_audit_target|app_secrets|health_stats|health_request_hours|scheduler_tasks|scheduler_history|idx_scheduler_history_task|idx_scheduler_history_started|scheduler_commands|backups|idx_backups_created|owners|api_tokens|idx_api_tokens_primary|idx_api_tokens_hash|idx_api_tokens_prefix|idx_api_tokens_owner|idx_api_tokens_active|idx_api_tokens_public_id|security_reports|idx_security_reports_status|security_thanks|captcha_challenges|idx_captcha_challenges_expires)\b`)
+var schemaMigrationErrorsLogged sync.Map
+
+var databaseObjectNames = regexp.MustCompile(`\b(rate_limits|idx_rate_limits_window|audit_log|idx_audit_timestamp|idx_audit_category|idx_audit_actor_ip|idx_audit_target|app_secrets|server_state|health_stats|health_request_hours|scheduler_tasks|scheduler_history|idx_scheduler_history_task|idx_scheduler_history_started|scheduler_commands|backups|idx_backups_created|owners|api_tokens|idx_api_tokens_primary|idx_api_tokens_hash|idx_api_tokens_prefix|idx_api_tokens_owner|idx_api_tokens_active|idx_api_tokens_public_id|security_reports|idx_security_reports_status|security_thanks|captcha_challenges|idx_captcha_challenges_expires)\b`)
 
 // DatabaseObjectName is the sole mapping for database table and index identifiers.
 func (s *Store) DatabaseObjectName(name string) string {
@@ -157,8 +324,11 @@ func OpenSQLiteWithLegacySecrets(path string, pool Pool, legacy map[string]strin
 		return nil, fmt.Errorf("connect SQLite reader: %w", err)
 	}
 	if err := store.EnsureSchema(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
+		var migrationErr *schemaMigrationError
+		if !errors.As(err, &migrationErr) {
+			_ = store.Close()
+			return nil, err
+		}
 	}
 	if _, err := store.ImportLegacySecrets(ctx, legacy); err != nil {
 		_ = store.Close()
@@ -200,6 +370,103 @@ func OpenConfiguredWithLegacySecrets(driver, databaseURL, token string, pool Poo
 	default:
 		return nil, fmt.Errorf("unsupported database driver %q", driver)
 	}
+}
+
+// OpenConfiguredForServer keeps startup available when a database dependency cannot be opened.
+func OpenConfiguredForServer(driver, databaseURL, token string, pool Pool, legacy map[string]string) (*Store, error) {
+	legacyCopy := make(map[string]string, len(legacy))
+	for key, value := range legacy {
+		legacyCopy[key] = value
+	}
+	connector := func() (*Store, error) {
+		return OpenConfiguredWithLegacySecrets(driver, databaseURL, token, pool, legacyCopy)
+	}
+	store, err := connector()
+	if err != nil {
+		store = &Store{reopen: connector}
+		store.setConnectionMaintenance()
+		return store, nil
+	}
+	store.reopen = connector
+	return store, nil
+}
+
+// Recover retries a failed database connection or incomplete schema migration in place.
+func (s *Store) Recover(ctx context.Context) error {
+	if s == nil {
+		return errors.New("database is unavailable")
+	}
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, pending := s.SchemaMaintenance()
+	maintenance, _ := s.SchemaMaintenance()
+	s.connectionMu.RLock()
+	read, write := s.read, s.write
+	s.connectionMu.RUnlock()
+	connected := read != nil && write != nil
+	if connected && !pending {
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := read.PingContext(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		s.connectionMu.Lock()
+		s.retired = append(s.retired, s.read)
+		if s.write != s.read {
+			s.retired = append(s.retired, s.write)
+		}
+		s.read, s.write = nil, nil
+		s.connectionMu.Unlock()
+		s.setConnectionMaintenance()
+		connected = false
+	}
+	if connected && pending && maintenance.Reason == "database_migration" {
+		if err := s.EnsureSchema(ctx); err != nil {
+			return err
+		}
+		return nil
+	}
+	if connected && pending && maintenance.Reason == "database_connection" {
+		s.connectionMu.Lock()
+		s.retired = append(s.retired, s.read)
+		if s.write != s.read {
+			s.retired = append(s.retired, s.write)
+		}
+		s.read, s.write = nil, nil
+		s.connectionMu.Unlock()
+		connected = false
+	}
+	if s.reopen == nil {
+		return errors.New("database reconnection is unavailable")
+	}
+	fresh, err := s.reopen()
+	if err != nil {
+		s.setConnectionMaintenance()
+		return errors.New("database reconnection failed")
+	}
+	s.connectionMu.Lock()
+	if s.read != nil {
+		s.retired = append(s.retired, s.read)
+	}
+	if s.write != nil && s.write != s.read {
+		s.retired = append(s.retired, s.write)
+	}
+	s.read, s.write, s.remote = fresh.read, fresh.write, fresh.remote
+	s.generatedSecretNames, s.tokenIDColumn = fresh.generatedSecretNames, fresh.tokenIDColumn
+	fresh.read, fresh.write = nil, nil
+	s.connectionMu.Unlock()
+	if info, pending := fresh.SchemaMaintenance(); pending {
+		s.maintenanceMu.Lock()
+		s.maintenance = &info
+		s.maintenanceMu.Unlock()
+		return errors.New("database schema migration remains incomplete")
+	}
+	s.clearSchemaMaintenance()
+	return nil
 }
 
 func openLibSQLWithLegacySecrets(databaseURL, token string, pool Pool, legacy map[string]string) (*Store, error) {
@@ -251,8 +518,11 @@ func openLibSQLWithLegacySecrets(databaseURL, token string, pool Pool, legacy ma
 	}
 	store := &Store{write: db, read: db, remote: true}
 	if err := store.EnsureSchema(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
+		var migrationErr *schemaMigrationError
+		if !errors.As(err, &migrationErr) {
+			_ = store.Close()
+			return nil, err
+		}
 	}
 	if _, err := store.ImportLegacySecrets(ctx, legacy); err != nil {
 		_ = store.Close()
@@ -348,10 +618,26 @@ func sqliteDSN(path string) (string, error) {
 }
 
 func (s *Store) Read(ctx context.Context) (*sql.DB, error) {
+	if s == nil {
+		return nil, errors.New("database is unavailable")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return s.read, nil
+	s.connectionMu.RLock()
+	read := s.read
+	s.connectionMu.RUnlock()
+	if read == nil {
+		return nil, errors.New("database is unavailable")
+	}
+	if err := read.PingContext(ctx); err != nil {
+		if ctx.Err() == nil && isConnectionFailure(err) {
+			s.markConnectionMaintenance(false)
+			return nil, errors.New("database is unavailable")
+		}
+		return nil, err
+	}
+	return read, nil
 }
 
 // Snapshot writes a consistent standalone SQLite database, including committed WAL state.
@@ -382,7 +668,13 @@ func (s *Store) Snapshot(ctx context.Context, destination string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	if _, err := s.write.ExecContext(ctx, "VACUUM INTO ?", absolute); err != nil {
+	s.connectionMu.RLock()
+	write := s.write
+	s.connectionMu.RUnlock()
+	if write == nil {
+		return errors.New("database is unavailable")
+	}
+	if _, err := write.ExecContext(ctx, "VACUUM INTO ?", absolute); err != nil {
 		return fmt.Errorf("create SQLite snapshot: %w", err)
 	}
 	file, err := os.OpenFile(absolute, os.O_RDONLY, 0)
@@ -398,6 +690,9 @@ func (s *Store) Snapshot(ctx context.Context, destination string) error {
 }
 
 func (s *Store) Write(ctx context.Context, fn func(*sql.Tx) error) error {
+	if s == nil {
+		return errors.New("database is unavailable")
+	}
 	if fn == nil {
 		return errors.New("write callback cannot be nil")
 	}
@@ -407,6 +702,9 @@ func (s *Store) Write(ctx context.Context, fn func(*sql.Tx) error) error {
 	for attempt := 0; attempt < 5; attempt++ {
 		err = s.writeOnce(ctx, fn)
 		if !isBusy(err) {
+			if ctx.Err() == nil && isConnectionFailure(err) {
+				s.markConnectionMaintenance(false)
+			}
 			return err
 		}
 		wait := time.Duration(25<<attempt)*time.Millisecond + time.Duration(mathrand.Intn(25))*time.Millisecond
@@ -417,6 +715,22 @@ func (s *Store) Write(ctx context.Context, fn func(*sql.Tx) error) error {
 		}
 	}
 	return err
+}
+
+func isConnectionFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{"database is closed", "database is unavailable", "connection refused", "connection reset", "connection lost", "server closed", "broken pipe", "disk i/o error", "database or disk is full", "unable to open database file", "sqlite_ioerr", "sqlite_full", "sqlite_cantopen"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowRateLimit atomically counts a request against the current and previous windows.
@@ -537,7 +851,13 @@ func (s *Store) AllowRateLimit(ctx context.Context, key string, limit int, windo
 }
 
 func (s *Store) writeOnce(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.write.BeginTx(ctx, nil)
+	s.connectionMu.RLock()
+	write := s.write
+	s.connectionMu.RUnlock()
+	if write == nil {
+		return errors.New("database is unavailable")
+	}
+	tx, err := write.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -549,10 +869,51 @@ func (s *Store) writeOnce(ctx context.Context, fn func(*sql.Tx) error) error {
 }
 
 func (s *Store) EnsureSchema(ctx context.Context) error {
-	return s.Write(ctx, func(tx *sql.Tx) error {
+	var migrationErr error
+	err := s.Write(ctx, func(tx *sql.Tx) error {
 		for _, statement := range schemaStatements {
 			if _, err := tx.ExecContext(ctx, s.mapObjectNames(statement)); err != nil {
 				return fmt.Errorf("ensure database schema: %w", err)
+			}
+		}
+		if err := migrateSecurityReportWindow(ctx, tx, s); err != nil {
+			var pending *schemaMigrationError
+			if !errors.As(err, &pending) {
+				return err
+			}
+			migrationErr = pending
+		}
+		schedulerColumns, err := tx.QueryContext(ctx, s.mapObjectNames(`PRAGMA table_info(scheduler_tasks)`))
+		if err != nil {
+			return fmt.Errorf("inspect scheduler lock schema: %w", err)
+		}
+		hasLockedBy, hasLockedAt := false, false
+		for schedulerColumns.Next() {
+			var cid, notNull, primaryKey int
+			var name, dataType string
+			var defaultValue sql.NullString
+			if err := schedulerColumns.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+				_ = schedulerColumns.Close()
+				return fmt.Errorf("read scheduler lock schema: %w", err)
+			}
+			switch name {
+			case "locked_by":
+				hasLockedBy = true
+			case "locked_at":
+				hasLockedAt = true
+			}
+		}
+		if err := schedulerColumns.Close(); err != nil {
+			return err
+		}
+		if !hasLockedBy {
+			if _, err := tx.ExecContext(ctx, s.mapObjectNames(`ALTER TABLE scheduler_tasks ADD COLUMN locked_by TEXT DEFAULT NULL`)); err != nil {
+				return fmt.Errorf("add scheduler lock holder: %w", err)
+			}
+		}
+		if !hasLockedAt {
+			if _, err := tx.ExecContext(ctx, s.mapObjectNames(`ALTER TABLE scheduler_tasks ADD COLUMN locked_at INTEGER DEFAULT NULL`)); err != nil {
+				return fmt.Errorf("add scheduler lock timestamp: %w", err)
 			}
 		}
 		rateColumns, err := tx.QueryContext(ctx, s.mapObjectNames(`PRAGMA table_info(rate_limits)`))
@@ -656,6 +1017,109 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if migrationErr != nil {
+		s.setSchemaMaintenance(migrationErr)
+		return migrationErr
+	}
+	s.clearSchemaMaintenance()
+	return nil
+}
+
+func migrateSecurityReportWindow(ctx context.Context, tx *sql.Tx, store *Store) error {
+	columns, err := tx.QueryContext(ctx, store.mapObjectNames(`PRAGMA table_info(security_reports)`))
+	if err != nil {
+		return migrationFailure("security_reports", "PRAGMA table_info(security_reports)", fmt.Errorf("inspect schema: %w", err))
+	}
+	hasIDWindow := false
+	for columns.Next() {
+		var cid, notNull, primaryKey int
+		var name, dataType string
+		var defaultValue sql.NullString
+		if err := columns.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			_ = columns.Close()
+			return migrationFailure("security_reports", "PRAGMA table_info(security_reports)", fmt.Errorf("read schema: %w", err))
+		}
+		if name == "id_window" {
+			hasIDWindow = true
+		}
+	}
+	if err := columns.Close(); err != nil {
+		return migrationFailure("security_reports", "PRAGMA table_info(security_reports)", err)
+	}
+	if !hasIDWindow {
+		if _, err := tx.ExecContext(ctx, store.mapObjectNames(`ALTER TABLE security_reports ADD COLUMN id_window BIGINT`)); err != nil {
+			return migrationFailure("security_reports", "ALTER TABLE security_reports ADD COLUMN id_window BIGINT", err)
+		}
+	}
+	const selectMissingWindows = `SELECT tracking_id,created_at FROM security_reports WHERE id_window IS NULL`
+	const backfillWindow = `UPDATE security_reports SET id_window=? WHERE tracking_id=? AND id_window IS NULL`
+	rows, err := tx.QueryContext(ctx, store.mapObjectNames(selectMissingWindows))
+	if err != nil {
+		return migrationFailure("security_reports", selectMissingWindows, fmt.Errorf("read legacy rows: %w", err))
+	}
+	type legacyReport struct {
+		trackingID string
+		createdAt  any
+	}
+	var reports []legacyReport
+	for rows.Next() {
+		var report legacyReport
+		if err := rows.Scan(&report.trackingID, &report.createdAt); err != nil {
+			_ = rows.Close()
+			return migrationFailure("security_reports", selectMissingWindows, err)
+		}
+		reports = append(reports, report)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return migrationFailure("security_reports", selectMissingWindows, err)
+	}
+	if err := rows.Close(); err != nil {
+		return migrationFailure("security_reports", selectMissingWindows, err)
+	}
+	for _, report := range reports {
+		createdAt, err := legacyTimestampUTC(report.createdAt)
+		if err != nil {
+			return migrationFailure("security_reports", backfillWindow, fmt.Errorf("report %s has no parseable UTC created_at; refusing to guess its identifier window: %w", report.trackingID, err))
+		}
+		window := int64(math.Floor(float64(createdAt.Unix()) / 172800))
+		if _, err := tx.ExecContext(ctx, store.mapObjectNames(backfillWindow), window, report.trackingID); err != nil {
+			return migrationFailure("security_reports", backfillWindow, err)
+		}
+	}
+	return nil
+}
+
+func migrationFailure(table, statement string, err error) error {
+	return &schemaMigrationError{table: table, statement: statement, err: err}
+}
+
+func legacyTimestampUTC(value any) (time.Time, error) {
+	switch timestamp := value.(type) {
+	case time.Time:
+		return timestamp.UTC(), nil
+	case int64:
+		return time.Unix(timestamp, 0).UTC(), nil
+	case []byte:
+		return parseLegacyTimestamp(string(timestamp))
+	case string:
+		return parseLegacyTimestamp(timestamp)
+	default:
+		return time.Time{}, fmt.Errorf("unsupported timestamp type %T", value)
+	}
+}
+
+func parseLegacyTimestamp(value string) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999Z07:00", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05", "2006-01-02"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unparseable timestamp %q", value)
 }
 
 func (s *Store) InitializeSecrets(ctx context.Context) error {
@@ -766,24 +1230,47 @@ func (s *Store) Secret(ctx context.Context, name string) ([]byte, error) {
 }
 
 func (s *Store) Close() error {
-	if s.write == nil || s.read == nil {
+	if s == nil {
 		return nil
 	}
+	s.connectionMu.Lock()
+	write, read, retired := s.write, s.read, s.retired
+	s.write, s.read, s.retired = nil, nil, nil
+	s.connectionMu.Unlock()
 	var checkpointErr error
-	if !s.remote {
-		if _, err := s.write.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	if write != nil && !s.remote {
+		if _, err := write.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 			checkpointErr = fmt.Errorf("checkpoint SQLite database: %w", err)
 		}
 	}
-	if s.read == s.write {
-		return errors.Join(checkpointErr, s.write.Close())
+	if read == write {
+		if write == nil {
+			return errors.Join(checkpointErr, closeDatabases(retired))
+		}
+		return errors.Join(checkpointErr, write.Close(), closeDatabases(retired))
 	}
-	readErr := s.read.Close()
-	writeErr := s.write.Close()
+	var readErr, writeErr error
+	if read != nil {
+		readErr = read.Close()
+	}
+	if write != nil {
+		writeErr = write.Close()
+	}
+	retiredErr := closeDatabases(retired)
 	if readErr != nil {
-		return errors.Join(checkpointErr, readErr, writeErr)
+		return errors.Join(checkpointErr, readErr, writeErr, retiredErr)
 	}
-	return errors.Join(checkpointErr, writeErr)
+	return errors.Join(checkpointErr, writeErr, retiredErr)
+}
+
+func closeDatabases(databases []*sql.DB) error {
+	var result error
+	for _, db := range databases {
+		if db != nil {
+			result = errors.Join(result, db.Close())
+		}
+	}
+	return result
 }
 
 func isBusy(err error) bool {
@@ -821,10 +1308,11 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_actor_ip ON audit_log(actor_ip)`,
 	`CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id)`,
 	`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS server_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS health_stats (id INTEGER PRIMARY KEY CHECK(id=1), requests_total INTEGER NOT NULL DEFAULT 0)`,
 	`INSERT OR IGNORE INTO health_stats(id, requests_total) VALUES(1, 0)`,
 	`CREATE TABLE IF NOT EXISTS health_request_hours (hour INTEGER PRIMARY KEY, request_count INTEGER NOT NULL DEFAULT 0)`,
-	`CREATE TABLE IF NOT EXISTS scheduler_tasks (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, schedule TEXT NOT NULL, last_run INTEGER, next_run INTEGER, last_status TEXT, last_error TEXT, run_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0)`,
+	`CREATE TABLE IF NOT EXISTS scheduler_tasks (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, schedule TEXT NOT NULL, last_run INTEGER, next_run INTEGER, last_status TEXT, last_error TEXT, run_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, locked_by TEXT DEFAULT NULL, locked_at INTEGER DEFAULT NULL)`,
 	`CREATE TABLE IF NOT EXISTS scheduler_history (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, status TEXT NOT NULL, error TEXT, duration_ms INTEGER)`,
 	`CREATE INDEX IF NOT EXISTS idx_scheduler_history_task ON scheduler_history(task_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_scheduler_history_started ON scheduler_history(started_at)`,

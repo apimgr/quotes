@@ -2,6 +2,7 @@ package i18n
 
 import (
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 var placeholderPattern = regexp.MustCompile(`\{[a-zA-Z][a-zA-Z0-9_]*\}`)
@@ -198,6 +200,29 @@ func TestLanguageFallbackAndTranslation(t *testing.T) {
 	}
 	if got := Direction("ar"); got != "rtl" {
 		t.Fatalf("Arabic direction = %q", got)
+	}
+}
+
+func TestLocalizedTimeFormattingUsesExplicitAndRequestZones(t *testing.T) {
+	instant := time.Date(2024, time.December, 31, 23, 30, 0, 0, time.UTC)
+	if got := FormatTimeInZone(instant, "en", "America/New_York"); got != "12/31/2024 6:30 PM" {
+		t.Fatalf("New York time = %q", got)
+	}
+	if got := FormatTimeInZone(instant, "ar", "UTC"); got != "٣١/١٢/٢٠٢٤ ١١:٣٠ م" {
+		t.Fatalf("Arabic UTC time = %q", got)
+	}
+	t.Setenv("TZ", "Asia/Tokyo")
+	if got := FormatTime(&http.Request{Host: "quotes.example"}, instant, "en"); got != "01/01/2025 8:30 AM" {
+		t.Fatalf("configured server time = %q", got)
+	}
+	if got := FormatTime(&http.Request{Host: "quotes.example.onion"}, instant, "en"); got != "12/31/2024 11:30 PM" {
+		t.Fatalf("Tor time = %q", got)
+	}
+	if got := FormatTime(&http.Request{Host: "quotes.example.onion:80"}, instant, "en"); got != "12/31/2024 11:30 PM" {
+		t.Fatalf("Tor time with port = %q", got)
+	}
+	if got := FormatTimeInZone(instant, "en", "invalid/zone"); got != "12/31/2024 11:30 PM" {
+		t.Fatalf("invalid timezone fallback = %q", got)
 	}
 }
 

@@ -24,6 +24,7 @@ type discoveredCLI struct {
 }
 
 type discoveryDocument struct {
+	Version       string                   `json:"version"`
 	CLIVersions   map[string]discoveredCLI `json:"cli_versions"`
 	CLIMinVersion string                   `json:"cli_min_version"`
 }
@@ -71,6 +72,15 @@ func checkForCLIUpdate(auto bool, command string) error {
 	}
 	if !wrapper.OK {
 		return errors.New(clientText("cli.update.error_discovery_unsuccessful"))
+	}
+	if isSemanticVersion(Version) && isSemanticVersion(wrapper.Data.Version) {
+		currentMajor, _, _ := parseSemanticVersion(Version)
+		serverMajor, _, _ := parseSemanticVersion(wrapper.Data.Version)
+		if currentMajor[0] != serverMajor[0] {
+			_, _ = fmt.Fprintln(os.Stderr, clientTextFormat("cli.update.major_version_mismatch", map[string]string{
+				"client": Version, "server": wrapper.Data.Version,
+			}))
+		}
 	}
 	remote := wrapper.Data.CLIVersions[runtime.GOOS+"-"+runtime.GOARCH]
 	if remote.Version != "" && !isSemanticVersion(remote.Version) {

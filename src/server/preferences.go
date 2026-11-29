@@ -1,9 +1,15 @@
 package server
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"hash"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +21,70 @@ import (
 )
 
 const csrfCookieName = "csrf_token"
+
+type csrfSecretContextKey struct{}
+
+func withCSRFCookieSecret(next http.Handler, secret []byte) http.Handler {
+	key := append([]byte(nil), secret...)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), csrfSecretContextKey{}, key)))
+	})
+}
+
+func csrfSecret(r *http.Request) []byte {
+	secret, _ := r.Context().Value(csrfSecretContextKey{}).([]byte)
+	return secret
+}
+
+func ownerCookieValue(r *http.Request) string {
+	cookie, _ := r.Cookie(ownerCookieName)
+	if cookie == nil {
+		return ""
+	}
+	return cookie.Value
+}
+
+func csrfMAC(secret []byte, owner string, nonce []byte) []byte {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte("csrf-v1\x00"))
+	writeLengthPrefixed(mac, []byte(owner))
+	writeLengthPrefixed(mac, nonce)
+	return mac.Sum(nil)
+}
+
+func writeLengthPrefixed(mac hash.Hash, value []byte) {
+	var size [4]byte
+	binary.BigEndian.PutUint32(size[:], uint32(len(value)))
+	_, _ = mac.Write(size[:])
+	_, _ = mac.Write(value)
+}
+
+func newCSRFToken(secret []byte, owner string) (string, error) {
+	if len(secret) == 0 {
+		return "", errors.New("CSRF signing secret is unavailable")
+	}
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	token := make([]byte, 64)
+	copy(token[:32], nonce[:])
+	copy(token[32:], csrfMAC(secret, owner, nonce[:]))
+	return base64.RawURLEncoding.EncodeToString(token), nil
+}
+
+func validCSRFToken(r *http.Request, cookieValue, provided string) bool {
+	secret := csrfSecret(r)
+	if len(secret) == 0 || len(cookieValue) != 86 || len(provided) != 86 || subtle.ConstantTimeCompare([]byte(cookieValue), []byte(provided)) != 1 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cookieValue)
+	if err != nil || len(raw) != 64 || base64.RawURLEncoding.EncodeToString(raw) != cookieValue {
+		return false
+	}
+	expected := csrfMAC(secret, ownerCookieValue(r), raw[:32])
+	return subtle.ConstantTimeCompare(expected, raw[32:]) == 1
+}
 
 func preferencesPage(w http.ResponseWriter, r *http.Request) {
 	csrf := ensureCSRFCookie(w, r)
@@ -68,7 +138,7 @@ func savePreferences(w http.ResponseWriter, r *http.Request, ownerService *owner
 		return
 	}
 	cookie, err := r.Cookie(csrfCookieName)
-	if err != nil || cookie.Value == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(r.FormValue("csrf_token"))) != 1 {
+	if err != nil || !validCSRFToken(r, cookie.Value, r.FormValue("csrf_token")) {
 		renderLocalizedErrorPage(w, r, http.StatusForbidden, "errors.api.title.forbidden", "errors.form.rejected")
 		return
 	}
@@ -191,11 +261,11 @@ func ensureCSRFCookie(w http.ResponseWriter, r *http.Request) string {
 	if !config.Get().Server.CSRF.Enabled {
 		return ""
 	}
-	if cookie, err := r.Cookie(csrfCookieName); err == nil && len(cookie.Value) >= 32 {
+	if cookie, err := r.Cookie(csrfCookieName); err == nil && validCSRFToken(r, cookie.Value, cookie.Value) {
 		return cookie.Value
 	}
 	for _, cookie := range (&http.Response{Header: w.Header()}).Cookies() {
-		if cookie.Name == csrfCookieName && len(cookie.Value) >= 32 {
+		if cookie.Name == csrfCookieName && validCSRFToken(r, cookie.Value, cookie.Value) {
 			return cookie.Value
 		}
 	}
@@ -209,11 +279,10 @@ func rotateCSRFCookie(w http.ResponseWriter, r *http.Request) {
 }
 
 func issueCSRFCookie(w http.ResponseWriter, r *http.Request) string {
-	var raw [32]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	token, err := newCSRFToken(csrfSecret(r), ownerCookieValue(r))
+	if err != nil {
 		return ""
 	}
-	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	secure := requestScheme(r) == "https"
 	switch strings.ToLower(strings.TrimSpace(config.Get().Server.CSRF.Secure)) {
 	case "true":

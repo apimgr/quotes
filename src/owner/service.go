@@ -107,6 +107,41 @@ func NewWithPolicy(store *database.Store, encryptionKey []byte, policy Policy) (
 
 func (s *Service) CookieMaxAge() time.Duration { return s.policy.CookieMaxAge }
 
+type CookieMigrationWindow struct {
+	StartedAt time.Time `json:"started_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// EnsureCookieMigrationWindow creates the persistent legacy-cookie deadline once.
+func (s *Service) EnsureCookieMigrationWindow(ctx context.Context) (CookieMigrationWindow, error) {
+	var window CookieMigrationWindow
+	err := s.store.Write(ctx, func(tx *sql.Tx) error {
+		started := time.Now().UTC()
+		candidate := CookieMigrationWindow{StartedAt: started, ExpiresAt: started.Add(s.policy.CookieMaxAge)}
+		value, err := json.Marshal(candidate)
+		if err != nil {
+			return fmt.Errorf("encode owner cookie migration window: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, s.store.MapObjectNames(`INSERT INTO server_state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`), "owner_cookie_legacy_window", string(value)); err != nil {
+			return fmt.Errorf("initialize owner cookie migration window: %w", err)
+		}
+		var stored string
+		if err := tx.QueryRowContext(ctx, s.store.MapObjectNames(`SELECT value FROM server_state WHERE key=?`), "owner_cookie_legacy_window").Scan(&stored); err != nil {
+			return fmt.Errorf("read owner cookie migration window: %w", err)
+		}
+		if err := json.Unmarshal([]byte(stored), &window); err != nil {
+			return fmt.Errorf("decode owner cookie migration window: %w", err)
+		}
+		if window.StartedAt.IsZero() || window.ExpiresAt.IsZero() {
+			return errors.New("owner cookie migration window is incomplete")
+		}
+		window.StartedAt = window.StartedAt.UTC()
+		window.ExpiresAt = window.ExpiresAt.UTC()
+		return nil
+	})
+	return window, err
+}
+
 func (s *Service) IdlePurgeDays() int { return s.policy.IdlePurgeDays }
 
 func (s *Service) MaxLinked() int { return s.policy.MaxLinked }

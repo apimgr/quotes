@@ -6,6 +6,14 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
+  "format": {
+    "date": "02/01/2006",
+    "time": "15:04",
+    "datetime": "02/01/2006 15:04",
+    "am": "a. m.",
+    "pm": "p. m.",
+    "digits": "0123456789"
+  },
   "common": {
     "save": "Guardar",
     "cancel": "Cancelar",
@@ -1471,6 +1479,7 @@
       "error_restore_executable": "No se pudo reemplazar el ejecutable de la CLI en {path} ({error}) ni restaurar el ejecutable original.",
       "error_locate_updated": "No se pudo localizar el ejecutable actualizado de la CLI.",
       "error_no_compatible_update": "No hay una actualización compatible con la versión {minimum}.",
+      "major_version_mismatch": "La versión {client} de la CLI y la versión {server} del servidor tienen versiones principales distintas.",
       "error_read_choice": "No se pudo leer la opción de actualización.",
       "error_replace_executable": "No se pudo reemplazar el ejecutable con la actualización.",
       "error_save_update": "No se pudo guardar la actualización.",
@@ -1803,6 +1812,16 @@
     "api_name": "API de Quotes"
   },
   "email": {
+    "maintenance_events": {
+      "entered": "El servidor entró en modo de mantenimiento",
+      "exited": "El servidor se recuperó del modo de mantenimiento",
+      "exhausted": "Se agotaron los intentos automáticos de recuperación de la base de datos"
+    },
+    "maintenance_actions": {
+      "retrying": "La recuperación automática lo volverá a intentar. Aún no se requiere ninguna acción.",
+      "recovered": "La base de datos se recuperó y se reanudó el funcionamiento normal.",
+      "operator_required": "Se requiere la intervención de una persona operadora. Corrige el problema de la base de datos y reinicia el servicio."
+    },
     "errors": {
       "invalid_name": "El nombre de la plantilla de correo no es válido.",
       "unknown_template": "Plantilla de correo desconocida: {name}.",
@@ -1821,6 +1840,10 @@
       "security_alert": {
         "subject": "Alerta de seguridad de {app_name}: {event}",
         "body": "Se ha informado de un evento de seguridad para {app_name}.\nEvento: {event}\nIP de origen: {ip}\n\n{details}\n\nSitio: {app_url}\nHora: {timestamp}"
+      },
+      "security_report_status": {
+        "subject": "Estado del informe de seguridad - {app_name}",
+        "body": "El estado del informe de seguridad {tracking_id} ahora es {status}.\n\n{app_name}"
       },
       "backup_complete": {
         "subject": "Copia de seguridad de {app_name} completada",
@@ -1861,6 +1884,10 @@
       "database_error": {
         "subject": "Error de base de datos en {app_name}",
         "body": "El error de base de datos persiste desde {since}.\nError: {error}\n\n{app_name}\n{app_url}"
+      },
+      "maintenance_notice": {
+        "subject": "{app_name}: {event}",
+        "body": "{event}.\nMotivo: {reason}\nDuración: {duration}\nIntentos: {attempts}\n\n{action}\n\n{app_name}\n{app_url}"
       },
       "update_available": {
         "subject": "Actualización {new_version} disponible para {app_name}",

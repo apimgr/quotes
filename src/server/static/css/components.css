@@ -317,6 +317,20 @@
     .tile-sm { min-block-size: var(--size-sm); }
   }
 
+  /* lg */
+  @media (min-width: 1024px) {
+    .container:not(.container-sm):not(.container-md):not(.container-lg) {
+      max-inline-size: var(--container-lg);
+    }
+  }
+
+  /* xl */
+  @media (min-width: 1280px) {
+    .container:not(.container-sm):not(.container-md):not(.container-lg) {
+      max-inline-size: var(--container-xl);
+    }
+  }
+
   /* Overflow fallback: app.js adds nav-collapsed only when inline links do not fit. */
   @media (min-width: 768px) {
     .nav-collapsed .nav-toggle { display: block; }

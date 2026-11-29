@@ -24,7 +24,7 @@ Webhook payloads contain summaries only, including for security reports: they ne
 
 ## Internal metrics
 
-Metrics are internal endpoints and require independent bearer credentials stored in `secrets.yml`: `/server/metrics/prometheus`, `/server/metrics/grafana`, and `/server/metrics/loki`. The Prometheus service is also available at `/server/metrics` and, when enabled, `/metrics`. Do not expose these routes through a public reverse proxy; use the configured network firewall as an additional control.
+Metrics are internal endpoints and require independent bearer credentials stored in `secrets.yml` by default: `/server/metrics/prometheus`, `/server/metrics/grafana`, and `/server/metrics/loki`. The Prometheus service is also available at `/server/metrics` and, when enabled, `/metrics`. `server.metrics.auth.allow_unauthenticated: true` is the only exception; it disables token checks for all services and is allowed only when a network firewall restricts access to a trusted internal network. Do not expose these routes through a public reverse proxy.
 
 ## Overlay networks
 

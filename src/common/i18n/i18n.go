@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/http"
+	"os"
 	"strings"
+	"time"
+	_ "time/tzdata"
 
 	"golang.org/x/text/feature/plural"
 	"golang.org/x/text/language"
@@ -153,6 +158,62 @@ func Format(code, key string, values map[string]string) string {
 		text = strings.ReplaceAll(text, "{"+name+"}", value)
 	}
 	return text
+}
+
+// FormatTime formats a timestamp in UTC for Tor requests and in the configured
+// server timezone for other requests.
+func FormatTime(r *http.Request, value time.Time, lang string) string {
+	if r != nil {
+		host := r.Host
+		if requestHost, _, err := net.SplitHostPort(host); err == nil {
+			host = requestHost
+		}
+		if strings.HasSuffix(strings.ToLower(host), ".onion") {
+			return FormatTimeInZone(value, lang, "UTC")
+		}
+	}
+	zone := strings.TrimSpace(os.Getenv("TZ"))
+	if zone == "" {
+		zone = "America/New_York"
+	}
+	return FormatTimeInZone(value, lang, zone)
+}
+
+// FormatTimeInZone formats a timestamp with a locale layout and an explicit
+// IANA timezone. Invalid zones fall back to UTC, never the host's local zone.
+func FormatTimeInZone(value time.Time, lang, zone string) string {
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		location = time.UTC
+	}
+	formatted := value.In(location).Format(Translate(lang, "format.datetime"))
+	if am := Translate(lang, "format.am"); am != "format.am" {
+		formatted = strings.ReplaceAll(formatted, "AM", am)
+	}
+	if pm := Translate(lang, "format.pm"); pm != "format.pm" {
+		formatted = strings.ReplaceAll(formatted, "PM", pm)
+	}
+	if digits := Translate(lang, "format.digits"); digits != "format.digits" {
+		formatted = localizeDigits(formatted, digits)
+	}
+	return formatted
+}
+
+func localizeDigits(value, digits string) string {
+	localized := []rune(digits)
+	if len(localized) != 10 {
+		return value
+	}
+	var result strings.Builder
+	result.Grow(len(value))
+	for _, character := range value {
+		if character >= '0' && character <= '9' {
+			result.WriteRune(localized[character-'0'])
+		} else {
+			result.WriteRune(character)
+		}
+	}
+	return result.String()
 }
 
 func TranslateFormat(code, key string, values map[string]string) string {

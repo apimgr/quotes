@@ -160,7 +160,7 @@ var quoteTemplate = newPageTemplate("quote", "template/page/quote.tmpl", templat
 var healthTemplate = newPageTemplate("health", "template/page/healthz.tmpl", template.FuncMap{
 	"nextTheme": nextTheme, "t": i18n.Translate, "healthClass": healthClass,
 	"formatCount": commonformat.Count, "formatCountInt": func(lang string, value int) string { return commonformat.Count(int64(value), lang) },
-	"formatBuildDate": func(value, lang string) string { return formatBuildDate(value, lang) }, "asset": assetURL, "themeColor": themeColor,
+	"asset": assetURL, "themeColor": themeColor,
 })
 
 var swaggerTemplate = newPageTemplate("swagger", "template/page/swagger.tmpl", template.FuncMap{

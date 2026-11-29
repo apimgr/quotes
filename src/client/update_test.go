@@ -1,8 +1,10 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -25,6 +27,47 @@ func TestCompareVersions(t *testing.T) {
 		if got := compareVersions(test.left, test.right); got != test.want {
 			t.Errorf("compareVersions(%q, %q) = %d, want %d", test.left, test.right, got, test.want)
 		}
+	}
+}
+
+func TestCheckForCLIUpdateWarnsOnlyOnMajorVersionMismatch(t *testing.T) {
+	originalURL, originalVersion, originalStderr := serverURL, Version, os.Stderr
+	t.Cleanup(func() { serverURL, Version, os.Stderr = originalURL, originalVersion, originalStderr })
+	Version = "1.2.3"
+	for _, test := range []struct {
+		name, serverVersion string
+		wantWarning         bool
+	}{
+		{name: "major mismatch", serverVersion: "2.0.0", wantWarning: true},
+		{name: "minor mismatch", serverVersion: "1.3.0"},
+		{name: "patch mismatch", serverVersion: "1.2.4"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				_, _ = io.WriteString(writer, `{"ok":true,"data":{"version":"`+test.serverVersion+`","cli_versions":{}}}`)
+			}))
+			defer server.Close()
+			serverURL = server.URL
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr = writer
+			if err := checkForCLIUpdate(false, ""); err != nil {
+				t.Fatal(err)
+			}
+			_ = writer.Close()
+			os.Stderr = originalStderr
+			warning, err := io.ReadAll(reader)
+			_ = reader.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotWarning := len(warning) != 0
+			if gotWarning != test.wantWarning {
+				t.Fatalf("warning = %q, want warning %t", warning, test.wantWarning)
+			}
+		})
 	}
 }
 

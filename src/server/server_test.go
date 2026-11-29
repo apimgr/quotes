@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -117,6 +118,59 @@ func testHandler(t *testing.T) http.Handler {
 	return NewHandlerWithDependencies(store, "test", "test", config.DefaultConfig().Server.RateLimit, "", db, nil, "", config.TrustedProxiesConfig{ClientIPHeader: "auto"}, nil, geoip.Policy{}, HandlerDependencies{Scheduler: schedulerRunner, EncryptionKey: make([]byte, 32), BuildCommit: "1234567", BuildDate: "2026-01-02T03:04:05Z"})
 }
 
+func testCSRFToken(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, browserRequest(http.MethodGet, "/server/preferences", nil))
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == csrfCookieName {
+			return cookie.Value
+		}
+	}
+	t.Fatal("preferences page did not set a CSRF cookie")
+	return ""
+}
+
+func TestSchemaMigrationMaintenanceHealthAndWriteGate(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "maintenance.db")
+	legacy, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`CREATE TABLE security_reports (tracking_id VARCHAR(32) PRIMARY KEY, severity VARCHAR(16) NOT NULL DEFAULT 'low', component VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(16) NOT NULL DEFAULT 'received', body_enc BLOB NOT NULL DEFAULT X'', body_alg VARCHAR(16) NOT NULL DEFAULT 'AES-256-GCM', contact_enc BLOB, credit_pref VARCHAR(8) NOT NULL DEFAULT 'no', credit_name VARCHAR(100), researcher_comment TEXT NOT NULL DEFAULT '', disclosure_date DATE, cve_requested BOOLEAN NOT NULL DEFAULT FALSE, token_hash VARCHAR(64) NOT NULL DEFAULT '', token_last_used DATE, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, closed_at TIMESTAMP)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO security_reports(tracking_id,created_at) VALUES(?,?)`, "sec_bad_time", "not-a-timestamp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.OpenSQLite(databasePath, database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	quotes, err := catalog.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandlerWithDependencies(quotes, "test", "test", config.DefaultConfig().Server.RateLimit, "", db, nil, "", config.TrustedProxiesConfig{ClientIPHeader: "auto"}, nil, geoip.Policy{}, HandlerDependencies{EncryptionKey: make([]byte, 32)})
+	health := httptest.NewRecorder()
+	healthRequest := httptest.NewRequest(http.MethodGet, "/api/v1/server/healthz", nil)
+	healthRequest.Header.Set("Accept", "application/json")
+	handler.ServeHTTP(health, healthRequest)
+	if health.Code != http.StatusServiceUnavailable || !strings.Contains(health.Body.String(), `"status": "maintenance"`) || !strings.Contains(health.Body.String(), `"reason": "database_migration"`) {
+		t.Fatalf("maintenance health response = %d %s", health.Code, health.Body.String())
+	}
+	write := httptest.NewRecorder()
+	handler.ServeHTTP(write, httptest.NewRequest(http.MethodPost, "/api/v1/server/preferences", strings.NewReader(`{}`)))
+	if write.Code != http.StatusServiceUnavailable || write.Header().Get("X-Maintenance-Mode") != "true" || !strings.Contains(write.Body.String(), `"error": "MAINTENANCE"`) {
+		t.Fatalf("maintenance write response = %d headers=%v body=%s", write.Code, write.Header(), write.Body.String())
+	}
+}
+
 func TestTrackingDisclosure(t *testing.T) {
 	if got := trackingDisclosure(""); !strings.Contains(got, "No analytics provider") {
 		t.Fatalf("disabled tracking disclosure = %q", got)
@@ -202,7 +256,7 @@ func TestPublicRoutes(t *testing.T) {
 
 func TestHealthTextIncludesOverlayAddresses(t *testing.T) {
 	response := httptest.NewRecorder()
-	writeFrontendHealthText(response, healthResponse{
+	writeFrontendHealthText(response, httptest.NewRequest(http.MethodGet, "http://quotes.example/server/healthz", nil), healthResponse{
 		Project: healthProject{Name: "Quotes", Tagline: "Tagline"},
 		Status:  "healthy",
 		Features: healthFeatures{
@@ -894,9 +948,10 @@ func TestPreferenceSyncSubmitRequiresConsentAndValidCSRF(t *testing.T) {
 
 func TestPreferenceCookiesRequireConsent(t *testing.T) {
 	handler := testHandler(t)
-	request := browserRequest(http.MethodPost, "/server/preferences", strings.NewReader("csrf_token=valid-csrf-token-0123456789abcdef&theme=light&redirect=%2Fserver%2Fpreferences"))
+	csrf := testCSRFToken(t, handler)
+	request := browserRequest(http.MethodPost, "/server/preferences", strings.NewReader("csrf_token="+url.QueryEscape(csrf)+"&theme=light&redirect=%2Fserver%2Fpreferences"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf-token-0123456789abcdef"})
+	request.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusSeeOther || !strings.Contains(response.Header().Get("Location"), "consent_required=1") {
@@ -1008,7 +1063,7 @@ func TestSecurityPolicyAndExternalPolicyURLs(t *testing.T) {
 
 func TestGlobalPrivacyControlBlocksConsentAcceptance(t *testing.T) {
 	handler := testHandler(t)
-	csrf := "csrf-token-for-gpc-consent-0123456789"
+	csrf := testCSRFToken(t, handler)
 	request := browserRequest(http.MethodPost, "/server/consent", strings.NewReader("csrf_token="+url.QueryEscape(csrf)+"&choice=accept"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Sec-GPC", "1")
@@ -1058,7 +1113,15 @@ func TestCCPAOptOutIsConfigurableAndPersisted(t *testing.T) {
 	if !strings.Contains(response.Body.String(), `name="ccpa_opt_out"`) {
 		t.Fatal("preferences page omitted the enabled CCPA opt-out control")
 	}
-	csrf := "csrf-token-for-ccpa-opt-out-0123456789"
+	csrf := ""
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == csrfCookieName {
+			csrf = cookie.Value
+		}
+	}
+	if csrf == "" {
+		t.Fatal("preferences page omitted the CSRF cookie")
+	}
 	request = browserRequest(http.MethodPost, "/server/ccpa", strings.NewReader("csrf_token="+url.QueryEscape(csrf)+"&ccpa_opt_out=on&redirect=%2Fserver%2Fprivacy%23ccpa-opt-out"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
@@ -1086,10 +1149,11 @@ func TestCCPAOptOutIsConfigurableAndPersisted(t *testing.T) {
 
 func TestGlobalPrivacyControlBlocksPreferenceCookies(t *testing.T) {
 	handler := testHandler(t)
-	request := browserRequest(http.MethodPost, "/server/preferences", strings.NewReader("csrf_token=valid-csrf-token-0123456789abcdef&theme=light&lang=fr"))
+	csrf := testCSRFToken(t, handler)
+	request := browserRequest(http.MethodPost, "/server/preferences", strings.NewReader("csrf_token="+url.QueryEscape(csrf)+"&theme=light&lang=fr"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Sec-GPC", "1")
-	request.AddCookie(&http.Cookie{Name: csrfCookieName, Value: "valid-csrf-token-0123456789abcdef"})
+	request.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusSeeOther {
@@ -1553,12 +1617,16 @@ func TestOwnerTokenWebAndAPIRoutes(t *testing.T) {
 	if got := request(http.MethodDelete, "/api/v1/server/preferences/tokens/"+linkedID, "", primary); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"revoked"`) {
 		t.Fatalf("revoke linked token: status=%d body=%s", got.Code, got.Body.String())
 	}
-	csrf := "csrf-token-for-owner-management-0123456789"
+	csrfSecret := []byte("test csrf signing secret with at least 32 bytes")
+	csrf, err := newCSRFToken(csrfSecret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	forget := browserRequest(http.MethodPost, "/server/preferences/token/forget", strings.NewReader("csrf_token="+url.QueryEscape(csrf)))
 	forget.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	forget.AddCookie(&http.Cookie{Name: csrfCookieName, Value: csrf})
 	forgetResponse := httptest.NewRecorder()
-	mux.ServeHTTP(forgetResponse, forget)
+	withCSRFCookieSecret(mux, csrfSecret).ServeHTTP(forgetResponse, forget)
 	if forgetResponse.Code != http.StatusSeeOther || forgetResponse.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
 		t.Fatalf("forget token response: status=%d headers=%v", forgetResponse.Code, forgetResponse.Header())
 	}

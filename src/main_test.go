@@ -447,6 +447,9 @@ func TestCheckServerStatusResponses(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "health text", status: http.StatusOK, body: "healthy\n", want: "healthy"},
+		{name: "degraded health", status: http.StatusOK, body: "status: degraded\n", wantErr: true},
+		{name: "localized degraded health", status: http.StatusOK, body: "Status: " + serverCLIText("health.status.degraded", nil) + "\n", wantErr: true},
+		{name: "localized healthy status", status: http.StatusOK, body: "Status: " + serverCLIText("health.status.healthy", nil) + "\n", want: "Status: " + serverCLIText("health.status.healthy", nil)},
 		{name: "empty success", status: http.StatusNoContent, want: "OK"},
 		{name: "unhealthy status", status: http.StatusServiceUnavailable, body: "down", wantErr: true},
 	} {

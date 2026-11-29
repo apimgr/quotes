@@ -174,7 +174,11 @@ pipeline {
                     steps {
                         sh '''
                             set -eu
-                            if grep -nE 'trufflesecurity/trufflehog:latest([^@]|$)|aquasec/trivy:0[.]70[.]0([^@]|$)' Jenkinsfile; then
+                            truffle_image='trufflesecurity/trufflehog:'
+                            truffle_tag='latest'
+                            trivy_image='aquasec/trivy:'
+                            trivy_tag='0[.]70[.]0'
+                            if grep -nE "${truffle_image}${truffle_tag}([^@]|$)|${trivy_image}${trivy_tag}([^@]|$)" Jenkinsfile; then
                                 echo 'ERROR: Jenkins Docker images must be pinned by sha256 digest'; exit 1
                             fi
                             if grep -R -nE '^\\s*pull_request_target\\s*:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null; then exit 1; fi
@@ -233,6 +237,7 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
+                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
                     cp ${PROJECT_NAME}-* "${RELDIR}/"
@@ -257,6 +262,7 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
+                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
                     cp ${PROJECT_NAME}-* "${RELDIR}/"
@@ -281,6 +287,7 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
+                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
                     cp ${PROJECT_NAME}-* "${RELDIR}/"

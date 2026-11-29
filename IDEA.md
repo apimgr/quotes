@@ -111,7 +111,7 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET | `/api/v1/quotes/random` | None | One random quote, optionally filtered by category. |
 | GET | `/api/v1/quotes/{id}` | None | One quote by global ID. |
 | GET | `/api/v1/server/{about,help,privacy,terms}` | None | Machine-readable page content. |
-| GET | `/api/v1/server/healthz` | None | Health status. |
+| GET | `/api/v1/server/healthz` | None | Health status including database maintenance reason and self-healing retry state when recovery is in progress. |
 | GET | `/api/v1/server/auth/check` | Bearer token | Machine-only validation; returns `data.kind` as `operator` or `owner` without echoing or recording use of the token. |
 | GET | `/api/v1/server/swagger`, `/api/swagger` | None | OpenAPI document and direct alias. |
 | GET, POST | `/api/v1/server/graphql`, `/api/graphql` | None | Read-only GraphQL queries; GET accepts `query`, optional `variables`, and `operationName`. |

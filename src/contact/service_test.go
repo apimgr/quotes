@@ -238,6 +238,14 @@ func TestSecurityReportIsEncryptedAndStatusTokenIsRateLimited(t *testing.T) {
 	if !strings.HasPrefix(submission.TrackingID, "sec_") || !submission.AckSent || len(mailer.messages) != 2 {
 		t.Fatalf("submission = %#v, sent messages = %d", submission, len(mailer.messages))
 	}
+	encryptionKey, err := store.Secret(context.Background(), "installation_secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := SecurityReportRecipient(context.Background(), store, submission.TrackingID, encryptionKey)
+	if err != nil || recipient != report.Email {
+		t.Fatalf("decrypted security report recipient = %q, %v", recipient, err)
+	}
 	parsed, err := url.Parse(submission.StatusURL)
 	if err != nil {
 		t.Fatal(err)

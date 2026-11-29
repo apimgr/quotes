@@ -25,8 +25,8 @@ Quote reads are public and read-only. MCP and owner-token management require the
 | GET | `/api/v1/server/security` | Security contact information and conditional PGP key fingerprint |
 | GET | `/api/v1/server/security/policy` | Vulnerability disclosure policy |
 | GET | `/api/v1/server/security/thanks` | Security acknowledgments |
-| POST | `/api/v1/server/reports/{name}` | Public browser CSP and network reports; accepts `application/csp-report` or `application/reports+json` and returns an empty `204` |
-| GET | `/api/v1/server/metrics[/{service}]` | Internal metrics; each service requires its own Bearer token. |
+| POST | `/api/v1/server/reports/{name}` | Public browser reports: `csp` accepts `application/csp-report`; `nel` and `default` accept `application/reports+json`. Malformed supported payloads are discarded with empty `204`; rate limits return empty `429` with `Retry-After`. |
+| GET | `/api/v1/server/metrics[/{service}]` | Internal metrics; each service requires its own Bearer token by default. |
 | GET | `/api/metrics[/{service}]` | Unversioned internal metrics aliases. |
 | GET | `/metrics[/{service}]` | Root internal aliases when `server.metrics.root.enabled` is true. |
 | GET, POST | `/api/v1/server/contact` | Contact report form definition and validated report submission |
@@ -65,7 +65,7 @@ Health responses include core checks and overlay checks when enabled. They also 
 
 The server distributes operator-provisioned CLI releases at `GET /cli/binaries/quotes-cli-{os}-{arch}[.exe]`. Release files live in `{data_dir}/cli` by default; `cli.binary_download.dir` in `yaml.d/maintenance.yml` can override the directory, and `cli.binary_download.require_auth` can require a bearer credential. The server reads `version.txt` and `sha256.txt`, recomputes each binary's SHA-256, and advertises or serves only files whose published hash matches. The server never downloads or builds these release files. An empty release directory produces an empty `cli_versions` map and binary requests return `404`.
 
-Metrics services are `prometheus`, `grafana`, and `loki`. `/server/metrics` is the Prometheus exposition handler; `/server/metrics/grafana` returns the importable dashboard and `/server/metrics/loki` returns bounded recent log streams. Their generated bearer tokens are stored separately under `server.metrics.auth.tokens` in `secrets.yml`. Query-string credentials are not accepted. Keep these internal endpoints behind network firewall rules and do not proxy them publicly.
+Metrics services are `prometheus`, `grafana`, and `loki`. `/server/metrics` is the Prometheus exposition handler; `/server/metrics/grafana` returns the importable dashboard and `/server/metrics/loki` returns bounded recent log streams. Their generated bearer tokens are stored separately under `server.metrics.auth.tokens` in `secrets.yml`. Query-string credentials are not accepted. Per-service bearer authentication is required by default. The only exception is explicitly setting `server.metrics.auth.allow_unauthenticated: true`, which disables token checks and is permitted only when a network firewall restricts access to a trusted internal network. Do not proxy these endpoints publicly.
 
 ## Examples
 

@@ -476,11 +476,14 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		_ = listener.Close()
 		return serverCLIError("read_legacy_database_secrets", nil, err)
 	}
-	databaseStore, err := database.OpenConfiguredWithLegacySecrets(cfg.Server.Database.Driver, cfg.Server.Database.URL, cfg.Server.Database.Token, database.Pool{}, legacySecrets)
+	databaseStore, err := database.OpenConfiguredForServer(cfg.Server.Database.Driver, cfg.Server.Database.URL, cfg.Server.Database.Token, database.Pool{}, legacySecrets)
 	if err != nil {
 		_ = listener.Close()
 		return serverCLIError("open_database", nil, err)
 	}
+	retryInterval, _ := time.ParseDuration(cfg.Server.Maintenance.SelfHealing.RetryInterval)
+	databaseStore.SetSelfHealingPolicy(retryInterval, cfg.Server.Maintenance.SelfHealing.MaxAttempts)
+	_, databaseMaintenance := databaseStore.SchemaMaintenance()
 	for _, key := range databaseStore.GeneratedSecretNames() {
 		if err := logger.Audit(logging.AuditRecord{
 			Event: "config.secret_generated", Category: "configuration", Severity: "info",
@@ -489,7 +492,7 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 			log.Printf("ERROR audit generated database secret: %v", err)
 		}
 	}
-	if len(legacySecrets) > 0 {
+	if len(legacySecrets) > 0 && !databaseMaintenance {
 		if err := config.RemoveLegacyDatabaseSecrets(filepath.Join(dirs.Config, "secrets.yml")); err != nil {
 			_ = databaseStore.Close()
 			_ = listener.Close()
@@ -547,6 +550,19 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		return serverCLIError("initialize_notifications", nil, err)
 	}
 	defer func() { closeWithLog("notification service", notifier.Close) }()
+	maintenanceRecipient := strings.TrimSpace(cfg.Server.Contact.Admin.Email)
+	maintenanceNotify := cfg.Server.Maintenance.Notify
+	if databaseMaintenance {
+		if state, pending := databaseStore.SchemaMaintenance(); pending {
+			recordMaintenanceAudit(logger, "server.maintenance_entered", state, 0, "success")
+			if maintenanceNotify.OnEnter {
+				sendMaintenanceNotice(notifier, maintenanceRecipient, cfg.Server.I18N.DefaultLanguage, state, "email.maintenance_events.entered", 0, "email.maintenance_actions.retrying")
+			}
+			if state.Exhausted {
+				recordMaintenanceExhausted(logger, notifier, maintenanceRecipient, cfg.Server.I18N.DefaultLanguage, state)
+			}
+		}
+	}
 	var metricsRegistry *metrics.Registry
 	if cfg.Server.Metrics.Enabled {
 		tokens := cfg.Server.Metrics.Auth.Tokens
@@ -756,9 +772,17 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		}
 		retryDelay := time.Duration(0)
 		if task.RetryDelay != "" {
-			retryDelay, _ = time.ParseDuration(task.RetryDelay)
+			var err error
+			retryDelay, err = time.ParseDuration(task.RetryDelay)
+			if err != nil {
+				return serverCLIError("register_scheduler_task", map[string]string{"name": name}, err)
+			}
 		}
-		if err := schedulerRunner.RegisterTask(name, task.Schedule, task.Enabled, task.RetryOnFail, retryDelay, callback); err != nil {
+		timeout, err := time.ParseDuration(task.Timeout)
+		if err != nil {
+			return serverCLIError("register_scheduler_task", map[string]string{"name": name}, err)
+		}
+		if err := schedulerRunner.RegisterTaskWithTimeout(name, task.Schedule, task.Enabled, task.RetryOnFail, retryDelay, timeout, callback); err != nil {
 			_ = listener.Close()
 			return serverCLIError("register_scheduler_task", map[string]string{"name": name}, err)
 		}
@@ -784,7 +808,17 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		return serverCLIError("start_i2p", nil, err)
 	}
 	defer func() { closeWithLog("I2P manager", i2pManager.Close) }()
-	schedulerRunner.Start()
+	if databaseMaintenance {
+		go retryDatabase(appCtx, databaseStore, retryInterval, cfg.Server.Maintenance.SelfHealing.MaxAttempts, logger, notifier, maintenanceRecipient, cfg.Server.I18N.DefaultLanguage, maintenanceNotify, func() {
+			if err := schedulerRunner.SyncStore(); err != nil {
+				log.Printf("scheduler state reload after database recovery failed: %v", err)
+			}
+			schedulerRunner.Start()
+		})
+	} else {
+		schedulerRunner.Start()
+		go retryDatabase(appCtx, databaseStore, retryInterval, cfg.Server.Maintenance.SelfHealing.MaxAttempts, logger, notifier, maintenanceRecipient, cfg.Server.I18N.DefaultLanguage, maintenanceNotify, nil)
+	}
 	defer schedulerRunner.Stop()
 	if token := config.TakeGeneratedOperatorTokenDisclosure(); token != "" {
 		fmt.Printf("%s\n", serverCLIText("cli.server.operator_token", map[string]string{"token": token}))
@@ -833,6 +867,104 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		return serverCLIError("serve_http", nil, err)
 	}
 	return nil
+}
+
+func retryDatabase(ctx context.Context, store *database.Store, interval time.Duration, maxAttempts int, logger *logging.Logger, notifier *notifications.Notifier, recipient, language string, notify config.MaintenanceNotifyConfig, recovered func()) {
+	if store == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			before, wasPending := store.SchemaMaintenance()
+			if state, pending := store.SchemaMaintenance(); pending && state.Exhausted {
+				return
+			}
+			retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := store.Recover(retryCtx)
+			cancel()
+			after, isPending := store.SchemaMaintenance()
+			if err != nil && isPending && !wasPending {
+				recordMaintenanceAudit(logger, "server.maintenance_entered", after, 0, "success")
+				if notify.OnEnter {
+					sendMaintenanceNotice(notifier, recipient, language, after, "email.maintenance_events.entered", 0, "email.maintenance_actions.retrying")
+				}
+			}
+			if err != nil && isPending && after.Exhausted && (!wasPending || !before.Exhausted) {
+				recordMaintenanceExhausted(logger, notifier, recipient, language, after)
+			}
+			if err == nil && wasPending && !isPending {
+				duration := time.Since(before.Since)
+				log.Printf("database recovered; leaving maintenance mode")
+				recordMaintenanceAudit(logger, "server.maintenance_exited", before, duration, "success")
+				if notify.OnExit {
+					sendMaintenanceNotice(notifier, recipient, language, before, "email.maintenance_events.exited", duration, "email.maintenance_actions.recovered")
+				}
+			}
+			if err == nil {
+				if recovered != nil {
+					recovered()
+					recovered = nil
+				}
+			}
+			if state, pending := store.SchemaMaintenance(); pending && state.Exhausted {
+				return
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
+func recordMaintenanceAudit(logger *logging.Logger, event string, state database.SchemaMaintenance, duration time.Duration, result string) {
+	if logger == nil {
+		return
+	}
+	severity := "info"
+	if event == "server.self_healing_exhausted" {
+		severity = "error"
+	}
+	details := map[string]any{"reason": state.Reason, "attempts": state.Attempts}
+	if duration > 0 {
+		details["duration"] = duration.Round(time.Second).String()
+	}
+	if err := logger.Audit(logging.AuditRecord{Event: event, Category: "system", Severity: severity, Actor: logging.Actor{Type: "system"}, Details: details, Reason: state.Reason, Result: result}); err != nil {
+		log.Printf("maintenance audit write failed event=%s", event)
+	}
+}
+
+func recordMaintenanceExhausted(logger *logging.Logger, notifier *notifications.Notifier, recipient, language string, state database.SchemaMaintenance) {
+	recordMaintenanceAudit(logger, "server.self_healing_exhausted", state, 0, "failure")
+	sendMaintenanceNotice(notifier, recipient, language, state, "email.maintenance_events.exhausted", 0, "email.maintenance_actions.operator_required")
+}
+
+func sendMaintenanceNotice(notifier *notifications.Notifier, recipient, language string, state database.SchemaMaintenance, eventKey string, duration time.Duration, actionKey string) {
+	if notifier == nil || recipient == "" || !notifier.Status().Enabled {
+		return
+	}
+	if normalized := i18n.Normalize(language); normalized == "" {
+		language = "en"
+	} else {
+		language = normalized
+	}
+	values := map[string]string{
+		"event":    i18n.Translate(language, eventKey),
+		"reason":   state.Reason,
+		"duration": duration.Round(time.Second).String(),
+		"attempts": fmt.Sprint(state.Attempts),
+		"action":   i18n.Translate(language, actionKey),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := notifier.SendTemplate(ctx, "maintenance_notice", recipient, values); err != nil {
+		log.Printf("maintenance email delivery failed event=%s", eventKey)
+	}
 }
 
 func resolveI2PEnabled(configValue, flagSet, flagValue bool, envValue string, envSet bool) (bool, error) {
@@ -984,10 +1116,32 @@ func checkServerStatus(address, port string, languages ...string) (string, error
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return "", serverCLIError("server_unhealthy_http", map[string]string{"status": strconv.Itoa(response.StatusCode)}, nil)
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
+	statusBody := strings.TrimSpace(string(body))
+	if healthStatus, found := statusLine(statusBody); found && healthStatus != "healthy" && healthStatus != i18n.Translate(serverCLILanguage, "health.status.healthy") {
+		message := serverCLIText("cli.server.errors.server_unhealthy", nil)
+		for _, status := range []string{"degraded", "unhealthy", "maintenance", "shutting_down", "starting", "restart_required"} {
+			localized := i18n.Translate(serverCLILanguage, "health.status."+status)
+			if healthStatus == status || strings.EqualFold(healthStatus, localized) {
+				message += ": " + localized
+				break
+			}
+		}
+		return "", errors.New(message)
+	}
+	if len(statusBody) == 0 {
 		return serverCLIText("cli.server.status_ok", nil), nil
 	}
-	return strings.TrimSpace(string(body)), nil
+	return statusBody, nil
+}
+
+func statusLine(body string) (string, bool) {
+	for _, line := range strings.Split(body, "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if found && strings.EqualFold(strings.TrimSpace(key), "status") {
+			return strings.TrimSpace(value), true
+		}
+	}
+	return "", false
 }
 
 func commandHelp(args []string, commands ...string) (string, bool) {

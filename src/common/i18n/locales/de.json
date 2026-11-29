@@ -6,6 +6,14 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
+  "format": {
+    "date": "02.01.2006",
+    "time": "15:04",
+    "datetime": "02.01.2006 15:04",
+    "am": "vorm.",
+    "pm": "nachm.",
+    "digits": "0123456789"
+  },
   "common": {
     "save": "Speichern",
     "cancel": "Abbrechen",
@@ -1471,6 +1479,7 @@
       "error_restore_executable": "CLI-Programmdatei unter {path} konnte nicht ersetzt ({error}) oder die ursprüngliche Programmdatei nicht wiederhergestellt werden.",
       "error_locate_updated": "Aktualisierte CLI-Programmdatei konnte nicht gefunden werden.",
       "error_no_compatible_update": "Kein kompatibles Update für Version {minimum} verfügbar.",
+      "major_version_mismatch": "CLI-Version {client} und Serverversion {server} verwenden unterschiedliche Hauptversionen.",
       "error_read_choice": "Update-Auswahl konnte nicht gelesen werden.",
       "error_replace_executable": "Ausführbare Datei konnte nicht durch das Update ersetzt werden.",
       "error_save_update": "Update konnte nicht gespeichert werden.",
@@ -1803,6 +1812,16 @@
     "api_name": "Quotes-API"
   },
   "email": {
+    "maintenance_events": {
+      "entered": "Der Server ist in den Wartungsmodus gewechselt",
+      "exited": "Der Server wurde aus dem Wartungsmodus wiederhergestellt",
+      "exhausted": "Alle automatischen Datenbank-Wiederherstellungsversuche sind ausgeschöpft"
+    },
+    "maintenance_actions": {
+      "retrying": "Die automatische Wiederherstellung versucht es erneut. Es ist noch keine Aktion erforderlich.",
+      "recovered": "Die Datenbank wurde wiederhergestellt und der Normalbetrieb fortgesetzt.",
+      "operator_required": "Ein Eingreifen ist erforderlich. Beheben Sie das Datenbankproblem und starten Sie den Dienst neu."
+    },
     "errors": {
       "invalid_name": "Der Name der E-Mail-Vorlage ist ungültig.",
       "unknown_template": "Unbekannte E-Mail-Vorlage: {name}.",
@@ -1821,6 +1840,10 @@
       "security_alert": {
         "subject": "Sicherheitswarnung für {app_name}: {event}",
         "body": "Für {app_name} wurde ein Sicherheitsereignis gemeldet.\nEreignis: {event}\nQuell-IP: {ip}\n\n{details}\n\nWebsite: {app_url}\nZeitpunkt: {timestamp}"
+      },
+      "security_report_status": {
+        "subject": "Sicherheitsbericht-Status - {app_name}",
+        "body": "Der Status des Sicherheitsberichts {tracking_id} lautet jetzt {status}.\n\n{app_name}"
       },
       "backup_complete": {
         "subject": "Sicherung von {app_name} abgeschlossen",
@@ -1861,6 +1884,10 @@
       "database_error": {
         "subject": "Datenbankfehler bei {app_name}",
         "body": "Seit {since} besteht ein Datenbankfehler.\nFehler: {error}\n\n{app_name}\n{app_url}"
+      },
+      "maintenance_notice": {
+        "subject": "{app_name}: {event}",
+        "body": "{event}.\nGrund: {reason}\nDauer: {duration}\nVersuche: {attempts}\n\n{action}\n\n{app_name}\n{app_url}"
       },
       "update_available": {
         "subject": "Update {new_version} für {app_name} verfügbar",

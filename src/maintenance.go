@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/apimgr/quotes/src/config"
+	"github.com/apimgr/quotes/src/contact"
 	"github.com/apimgr/quotes/src/database"
 	notifications "github.com/apimgr/quotes/src/notification"
 	"github.com/apimgr/quotes/src/overlay"
@@ -801,10 +802,63 @@ func runSecurityMaintenance(args []string, configPath, databaseDir string) error
 		if len(values) == 0 {
 			return serverCLIError("maintenance_security_update_field_required", nil, nil)
 		}
-		return updateSecurityReport(store, id, values)
+		oldStatus := ""
+		if values["status"] != "" {
+			reader, err := store.Read(ctx)
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			if err := reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT status FROM security_reports WHERE tracking_id=?`), id).Scan(&oldStatus); err != nil {
+				return serverCLIError("maintenance_security_report", map[string]string{"tracking_id": id}, err)
+			}
+		}
+		if err := updateSecurityReport(store, id, values); err != nil {
+			return err
+		}
+		if status := values["status"]; status != "" && status != oldStatus {
+			return notifySecurityReportStatus(configPath, store, id, status)
+		}
+		return nil
 	default:
 		return serverCLIError("maintenance_security_action_unknown", map[string]string{"action": args[0]}, nil)
 	}
+}
+
+func notifySecurityReportStatus(configPath string, store *database.Store, trackingID, status string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return maintenanceFailure(err)
+	}
+	mail := cfg.Server.Notifications.Email
+	if strings.TrimSpace(mail.SMTP.Host) == "" || strings.TrimSpace(mail.From.Email) == "" {
+		return nil
+	}
+	recipient, err := contact.SecurityReportRecipient(context.Background(), store, trackingID, cfg.Server.EncryptionKey)
+	if err != nil {
+		return maintenanceFailure(err)
+	}
+	if recipient == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	notifier, err := notifications.Start(ctx, notifications.Config{
+		SMTP:     notifications.SMTPConfig{Host: mail.SMTP.Host, Port: mail.SMTP.Port, Username: mail.SMTP.Username, Password: mail.SMTP.Password, TLS: mail.SMTP.TLS},
+		FromName: mail.From.Name, FromEmail: mail.From.Email, ReplyTo: mail.ReplyTo,
+		AppName: "Quotes", AppURL: cfg.Server.BaseURL, FQDN: cfg.Server.FQDN,
+		ConfigDir: filepath.Dir(configPath), Language: cfg.Server.I18N.DefaultLanguage,
+	}, nil)
+	if err != nil {
+		return maintenanceFailure(err)
+	}
+	defer func() { closeWithLog("notification service", notifier.Close) }()
+	if !notifier.Status().Enabled {
+		return nil
+	}
+	return maintenanceFailure(notifier.SendTemplate(ctx, "security_report_status", recipient, map[string]string{
+		"tracking_id": trackingID,
+		"status":      status,
+	}))
 }
 
 func updateSecurityReport(store *database.Store, id string, values map[string]string) error {

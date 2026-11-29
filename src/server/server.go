@@ -100,15 +100,16 @@ type rateCounter struct {
 }
 
 type rateLimiter struct {
-	mu            sync.Mutex
-	requests      map[string]rateCounter
-	database      *database.Store
-	owners        *owners.Service
-	operatorToken string
-	limits        config.RateLimitConfig
-	dynamic       bool
-	logger        *logging.Logger
-	metrics       *metrics.Registry
+	mu             sync.Mutex
+	requests       map[string]rateCounter
+	database       *database.Store
+	owners         *owners.Service
+	operatorToken  string
+	limits         config.RateLimitConfig
+	dynamic        bool
+	logger         *logging.Logger
+	metrics        *metrics.Registry
+	identitySecret []byte
 }
 
 func newRateLimiter(limits config.RateLimitConfig) *rateLimiter {
@@ -190,7 +191,12 @@ func (l *rateLimiter) allow(key string, limit int, window, retention time.Durati
 func (l *rateLimiter) allowRequest(ctx context.Context, key string, bucket config.RateLimitBucketConfig, retention time.Duration, now time.Time) (bool, time.Duration, error) {
 	window := time.Duration(bucket.Window) * time.Second
 	if l.database != nil {
-		return l.database.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now)
+		allowed, retryAfter, err := l.database.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now)
+		if err == nil {
+			return allowed, retryAfter, nil
+		}
+		allowed, retryAfter = l.allow(key, bucket.Requests, window, retention, now)
+		return allowed, retryAfter, nil
 	}
 	allowed, retryAfter := l.allow(key, bucket.Requests, window, retention, now)
 	return allowed, retryAfter, nil
@@ -405,6 +411,9 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	}
 	limiter := newRateLimiter(limits)
 	limiter.database = databaseStore
+	if databaseStore != nil {
+		limiter.identitySecret, _ = databaseStore.Secret(context.Background(), "installation_secret")
+	}
 	limiter.owners = ownerService
 	limiter.operatorToken = operatorToken
 	limiter.dynamic = databaseStore != nil && limits == normalizeRateLimitConfig(config.Get().Server.RateLimit)
@@ -549,18 +558,19 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 				"title": status.Project.Name + " - Health Status", "exactTitle": true,
 				"Lang": status.Lang, "Dir": status.Dir, "Theme": status.Theme,
 				"CSRF": status.CSRF, "Status": status.Status, "Version": status.Version,
-				"Project": status.Project, "Build": status.Build,
+				"Project": status.Project, "Build": status.Build, "BuildDateHuman": formatBuildDate(r, status.Build.Date, status.Lang),
 				"GoVersion": status.GoVersion, "Uptime": commonformat.Duration(time.Since(processStarted), status.Lang), "Mode": status.Mode,
 				"Timestamp": status.Timestamp.Format(time.RFC3339), "Features": status.Features, "Checks": status.Checks, "Stats": status.Stats,
+				"Maintenance":    status.Maintenance,
 				"Collections":    status.Collections,
-				"TimestampHuman": formatHealthTimestamp(status.Timestamp), "CheckRows": healthCheckRows(status.Checks, status.Lang),
+				"TimestampHuman": formatHealthTimestamp(r, status.Timestamp, status.Lang), "CheckRows": healthCheckRows(status.Checks, status.Lang),
 				"LanguageName": status.LanguageName,
 			})
 			writeHTMLStatus(w, r, healthTemplate, data, healthHTTPStatus(status))
 		case strings.Contains(accept, "text/plain"):
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(healthHTTPStatus(status))
-			writeFrontendHealthText(w, status, languageFor(r))
+			writeFrontendHealthText(w, r, status, languageFor(r))
 		default:
 			writeJSON(w, healthHTTPStatus(status), status)
 		}
@@ -580,7 +590,7 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	}
 	mux.HandleFunc("GET /api/healthz", healthJSON)
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/healthz", healthJSON)
-	cspReportRoute := routeWithHandler(http.MethodPost, "/api/"+apiVersion+"/server/reports/{name}", http.HandlerFunc(cspReportHandler()))
+	cspReportRoute := routeWithHandler(http.MethodPost, "/api/"+apiVersion+"/server/reports/{name}", http.HandlerFunc(cspReportHandler(limiter)))
 	mux.Add(cspReportRoute)
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/healthz.txt", func(w http.ResponseWriter, r *http.Request) {
 		status := healthStatus(store, version, buildCommit, buildDate, databaseStore, schedulerRunner, i2pManager, torManager, healthRegistry, languageFor(r))
@@ -729,9 +739,18 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	handler = withTorHostname(handler, torManager)
 	handler = withOperatorRuntimeInfo(handler, version, buildDate, torManager, i2pManager)
 	handler = torControlGate(handler)
+	handler = schemaMaintenanceMiddleware(handler, databaseStore)
 	dispatchHandler = mux
 	initializeHealthCounters(databaseStore)
-	return RecoverMiddleware(healthRequestMiddleware(handler, databaseStore)), mux
+	var csrfSigningSecret []byte
+	if databaseStore != nil {
+		var err error
+		csrfSigningSecret, err = databaseStore.Secret(context.Background(), "csrf_token_secret")
+		if err != nil {
+			log.Printf("CSRF token signing secret unavailable: %v", err)
+		}
+	}
+	return RecoverMiddleware(withCSRFCookieSecret(healthRequestMiddleware(handler, databaseStore), csrfSigningSecret)), mux
 }
 
 func metricsServiceHandler(registry *metrics.Registry) http.Handler {
@@ -1521,7 +1540,7 @@ func validateFrontendCSRF(w http.ResponseWriter, r *http.Request) bool {
 			provided = strings.TrimSpace(r.FormValue("csrf_token"))
 		}
 	}
-	valid := err == nil && cookie.Value != "" && provided != "" && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(provided)) == 1
+	valid := err == nil && cookie.Value != "" && provided != "" && validCSRFToken(r, cookie.Value, provided)
 	if valid {
 		return true
 	}
@@ -3168,25 +3187,41 @@ func methodGuard(next http.Handler) http.Handler {
 }
 
 type healthResponse struct {
-	Project        healthProject  `json:"project"`
-	Status         string         `json:"status"`
-	PendingRestart bool           `json:"pending_restart,omitempty"`
-	RestartReason  []string       `json:"restart_reason,omitempty"`
-	Version        string         `json:"version"`
-	GoVersion      string         `json:"go_version"`
-	Build          healthBuild    `json:"build"`
-	Uptime         string         `json:"uptime"`
-	Mode           string         `json:"mode"`
-	Timestamp      time.Time      `json:"timestamp"`
-	Features       healthFeatures `json:"features"`
-	Checks         healthChecks   `json:"checks"`
-	Stats          healthStats    `json:"stats"`
-	Collections    map[string]int `json:"-"`
-	Theme          string         `json:"-"`
-	CSRF           string         `json:"-"`
-	Lang           string         `json:"-"`
-	Dir            string         `json:"-"`
-	LanguageName   string         `json:"-"`
+	Project        healthProject      `json:"project"`
+	Status         string             `json:"status"`
+	PendingRestart bool               `json:"pending_restart,omitempty"`
+	RestartReason  []string           `json:"restart_reason,omitempty"`
+	Maintenance    *healthMaintenance `json:"maintenance,omitempty"`
+	Version        string             `json:"version"`
+	GoVersion      string             `json:"go_version"`
+	Build          healthBuild        `json:"build"`
+	Uptime         string             `json:"uptime"`
+	Mode           string             `json:"mode"`
+	Timestamp      time.Time          `json:"timestamp"`
+	Features       healthFeatures     `json:"features"`
+	Checks         healthChecks       `json:"checks"`
+	Stats          healthStats        `json:"stats"`
+	Collections    map[string]int     `json:"-"`
+	Theme          string             `json:"-"`
+	CSRF           string             `json:"-"`
+	Lang           string             `json:"-"`
+	Dir            string             `json:"-"`
+	LanguageName   string             `json:"-"`
+}
+
+type healthMaintenance struct {
+	Reason      string            `json:"reason"`
+	Message     string            `json:"message"`
+	Since       time.Time         `json:"since"`
+	SelfHealing healthSelfHealing `json:"self_healing"`
+}
+
+type healthSelfHealing struct {
+	Enabled     bool       `json:"enabled"`
+	Exhausted   bool       `json:"exhausted"`
+	Attempts    int        `json:"attempts"`
+	LastAttempt *time.Time `json:"last_attempt"`
+	NextAttempt *time.Time `json:"next_attempt"`
 }
 
 type healthProject struct {
@@ -3367,6 +3402,19 @@ func healthRequestSnapshot() (int64, int64, int) {
 }
 
 func healthStatus(store *catalog.Catalog, version, buildCommit, buildDate string, databaseStore *database.Store, schedulerRunner *scheduler.Scheduler, i2pManager *overlay.I2PManager, torManager *overlay.TorManager, registry *healthRegistry, lang string) healthResponse {
+	var maintenance *healthMaintenance
+	if info, pending := databaseStore.SchemaMaintenance(); pending {
+		var lastAttempt, nextAttempt *time.Time
+		if !info.LastAttempt.IsZero() {
+			value := info.LastAttempt
+			lastAttempt = &value
+		}
+		if !info.NextAttempt.IsZero() {
+			value := info.NextAttempt
+			nextAttempt = &value
+		}
+		maintenance = &healthMaintenance{Reason: info.Reason, Message: info.Message, Since: info.Since, SelfHealing: healthSelfHealing{Enabled: !info.Exhausted, Exhausted: info.Exhausted, Attempts: info.Attempts, LastAttempt: lastAttempt, NextAttempt: nextAttempt}}
+	}
 	counts := store.Categories()
 	total := 0
 	for _, count := range counts {
@@ -3445,7 +3493,38 @@ func healthStatus(store *catalog.Catalog, version, buildCommit, buildDate string
 			}
 		}
 	}
-	return healthResponse{Project: healthProject{Name: i18n.Translate(lang, "project.name"), Tagline: i18n.Translate(lang, "health.project_tagline"), Description: i18n.Translate(lang, "health.project_description")}, Status: status, Version: version, GoVersion: runtime.Version(), Build: healthBuild{Commit: commit, Date: buildDate}, Uptime: compactUptime(time.Since(processStarted)), Mode: mode.Get().String(), Timestamp: time.Now().UTC().Truncate(time.Second), Features: healthFeatures{Tor: torStatus, I2P: i2pStatus, GeoIP: geoEnabled}, Checks: checks, Stats: healthStats{RequestsTotal: requestsTotal, Requests24h: requests24h, ActiveConnections: activeConnections, TotalQuotes: int64(total), Collections: counts}, Collections: counts}
+	if maintenance != nil {
+		status = "maintenance"
+		checks.Database = "error"
+	}
+	return healthResponse{Project: healthProject{Name: i18n.Translate(lang, "project.name"), Tagline: i18n.Translate(lang, "health.project_tagline"), Description: i18n.Translate(lang, "health.project_description")}, Status: status, Maintenance: maintenance, Version: version, GoVersion: runtime.Version(), Build: healthBuild{Commit: commit, Date: buildDate}, Uptime: compactUptime(time.Since(processStarted)), Mode: mode.Get().String(), Timestamp: time.Now().UTC().Truncate(time.Second), Features: healthFeatures{Tor: torStatus, I2P: i2pStatus, GeoIP: geoEnabled}, Checks: checks, Stats: healthStats{RequestsTotal: requestsTotal, Requests24h: requests24h, ActiveConnections: activeConnections, TotalQuotes: int64(total), Collections: counts}, Collections: counts}
+}
+
+func schemaMaintenanceMiddleware(next http.Handler, store *database.Store) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, pending := store.SchemaMaintenance()
+		if !pending || (info.Reason == "database_migration" && (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions)) || (info.Reason == "database_connection" && maintenanceHealthPath(r.URL.Path)) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		retry := int(time.Until(info.NextAttempt).Seconds())
+		if retry < 1 {
+			retry = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		w.Header().Set("X-Maintenance-Mode", "true")
+		w.Header().Set("X-Maintenance-Reason", info.Reason)
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{OK: false, Error: "MAINTENANCE", Message: "Server is in maintenance mode due to: Database schema upgrade failed", Details: map[string]interface{}{"reason": info.Reason, "self_healing": true}})
+	})
+}
+
+func maintenanceHealthPath(path string) bool {
+	switch path {
+	case "/healthz", "/server/healthz", "/api/healthz", "/api/v1/server/healthz", "/api/v1/server/healthz.txt":
+		return true
+	default:
+		return false
+	}
 }
 
 func i2pHealthOverlay(state overlay.I2PStatus) healthOverlay {
@@ -3484,18 +3563,18 @@ func writeHealthText(w http.ResponseWriter, status healthResponse) {
 	_, _ = fmt.Fprintf(w, "stats.requests_total: %d\nstats.requests_24h: %d\nstats.active_connections: %d\nstats.total_quotes: %d\n", status.Stats.RequestsTotal, status.Stats.Requests24h, status.Stats.ActiveConnections, status.Stats.TotalQuotes)
 }
 
-func writeFrontendHealthText(w http.ResponseWriter, status healthResponse, lang string) {
+func writeFrontendHealthText(w http.ResponseWriter, r *http.Request, status healthResponse, lang string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "%s - %s\n\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n%s: %s\n\n%s\n  %s: %s\n  %s: %s\n  %s: %s\n\n%s\n  %s: %s\n  %s: %s\n  %s: %s\n  %s: %s\n",
 		status.Project.Name, status.Project.Tagline,
 		i18n.Translate(lang, "health.status_label"), i18n.Translate(lang, "health.status."+status.Status),
 		i18n.Translate(lang, "health.version"), status.Version,
 		i18n.Translate(lang, "health.build_commit"), status.Build.Commit,
-		i18n.Translate(lang, "health.build_date"), formatBuildDate(status.Build.Date, lang),
+		i18n.Translate(lang, "health.build_date"), formatBuildDate(r, status.Build.Date, lang),
 		i18n.Translate(lang, "health.go_version"), status.GoVersion,
 		i18n.Translate(lang, "health.uptime"), commonformat.Duration(time.Since(processStarted), lang),
 		i18n.Translate(lang, "health.mode"), status.Mode,
-		i18n.Translate(lang, "health.checked"), formatHealthTimestamp(status.Timestamp),
+		i18n.Translate(lang, "health.checked"), formatHealthTimestamp(r, status.Timestamp, lang),
 		i18n.Translate(lang, "health.section.features"),
 		i18n.Translate(lang, "health.tor"), localizedHealthStatus(lang, status.Features.Tor.Status),
 		i18n.Translate(lang, "health.i2p"), localizedHealthStatus(lang, status.Features.I2P.Status),
@@ -3534,12 +3613,12 @@ func boolStatus(value bool) string {
 	return "disabled"
 }
 
-func formatBuildDate(value, lang string) string {
+func formatBuildDate(r *http.Request, value, lang string) string {
 	parsed, err := time.Parse(time.RFC3339, value)
 	if err != nil {
 		return i18n.Translate(lang, "health.status.error")
 	}
-	return formatHealthTimestamp(parsed)
+	return formatHealthTimestamp(r, parsed, lang)
 }
 
 func healthHTTPStatus(status healthResponse) int {
@@ -3560,8 +3639,8 @@ func healthClass(value string) string {
 	}
 }
 
-func formatHealthTimestamp(value time.Time) string {
-	return value.UTC().Format("January 02, 2006 at 15:04:05 UTC")
+func formatHealthTimestamp(r *http.Request, value time.Time, lang string) string {
+	return i18n.FormatTime(r, value, lang)
 }
 
 func healthCheckRows(checks healthChecks, lang string) []map[string]string {

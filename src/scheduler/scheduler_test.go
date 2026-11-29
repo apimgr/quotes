@@ -43,6 +43,68 @@ func TestSchedulerLifecycle(t *testing.T) {
 	s.Stop()
 }
 
+func TestPersistentTaskLockIsAtomicAndReleasedWithFinish(t *testing.T) {
+	store, err := database.OpenSQLite(filepath.Join(t.TempDir(), "scheduler-lock.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	first, err := NewWithStore(store, "UTC", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewWithStore(store, "UTC", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.RegisterTask("locked", "@every 1h", true, false, 0, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	task := first.tasks["locked"]
+	acquired, err := first.updateRunStart(task, time.Time{}, time.Now().Add(time.Hour), "node:one")
+	if err != nil || !acquired {
+		t.Fatalf("first lock acquisition = %v, %v", acquired, err)
+	}
+	acquired, err = second.updateRunStart(task, time.Time{}, time.Now().Add(time.Hour), "cli:two")
+	if err != nil || acquired {
+		t.Fatalf("concurrent lock acquisition = %v, %v; want not acquired", acquired, err)
+	}
+	task.Timeout = time.Minute
+	if err := store.Write(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE scheduler_tasks SET locked_at=? WHERE id='locked'`, time.Now().Add(-20*time.Minute).Unix())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acquired, err = second.updateRunStart(task, time.Time{}, time.Now().Add(time.Hour), "cli:two")
+	if err != nil || !acquired {
+		t.Fatalf("stale lock takeover = %v, %v", acquired, err)
+	}
+	task.LastStatus = "success"
+	if err := second.updateRunFinish(task, time.Now().Add(-time.Second), time.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
+	read, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var holder sql.NullString
+	var lockedAt sql.NullInt64
+	if err := read.QueryRow(`SELECT locked_by,locked_at FROM scheduler_tasks WHERE id='locked'`).Scan(&holder, &lockedAt); err != nil {
+		t.Fatal(err)
+	}
+	if holder.Valid || lockedAt.Valid {
+		t.Fatalf("finished task retained lock: holder=%v locked_at=%v", holder, lockedAt)
+	}
+	var interrupted int
+	if err := read.QueryRow(`SELECT COUNT(*) FROM scheduler_history WHERE task_id='locked' AND status='interrupted'`).Scan(&interrupted); err != nil {
+		t.Fatal(err)
+	}
+	if interrupted != 1 {
+		t.Fatalf("stale run history status count = %d, want 1 interrupted row", interrupted)
+	}
+}
+
 func TestSchedulerStopMarksRunningTaskInterrupted(t *testing.T) {
 	previousWait := shutdownWait
 	shutdownWait = 25 * time.Millisecond

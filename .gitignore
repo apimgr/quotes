@@ -55,5 +55,3 @@ secrets.yml
 .claude/history.jsonl
 .cursor/settings.json
 .windsurf/settings.json
-.aider/
-.ai/

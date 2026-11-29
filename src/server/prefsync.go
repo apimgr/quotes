@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"mime"
@@ -237,7 +236,7 @@ func refererPath(r *http.Request) string {
 
 func validCSRF(r *http.Request) bool {
 	cookie, err := r.Cookie(csrfCookieName)
-	return err == nil && cookie.Value != "" && subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(r.FormValue("csrf_token"))) == 1
+	return err == nil && cookie.Value != "" && validCSRFToken(r, cookie.Value, r.FormValue("csrf_token"))
 }
 
 func apiPreferenceApply(w http.ResponseWriter, r *http.Request) {

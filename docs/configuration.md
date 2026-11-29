@@ -2,6 +2,8 @@
 
 Configuration is file-backed. The merged files are the only source of operator-editable settings. Database records hold application state, not configuration. There is no web administration panel or runtime configuration mutation API.
 
+Human-readable timestamps on clearnet pages use the process `TZ` IANA timezone (default `America/New_York`); Tor pages always use UTC to avoid disclosing the operator's timezone. Machine-readable API and feed timestamps remain UTC. The scheduler uses `server.scheduler.timezone` for cron tasks except log rotation, which always runs at 00:00 UTC.
+
 ## Files and precedence
 
 The configuration directory contains `server.yml`, `yaml.d/` area files, and `secrets.yml`. The merge order is built-in defaults, `server.yml`, `yaml.d/*.yml` and `yaml.d/*.yaml` in byte-wise filename order, then `secrets.yml`. Later values override earlier values. Maps merge recursively; lists and scalars replace the earlier value. CLI flags and environment variables have the precedence specified for each setting.
@@ -46,6 +48,27 @@ web:
 ```
 
 `/.well-known/llms.txt` and `/llms.txt` are always available. An operator may add up to ten Markdown sections; unsafe links are reduced to plain link text and HTML tags are escaped. `web.security.report_url` sets the primary private vulnerability-reporting URL, `web.security.policy` replaces the built-in coordinated disclosure policy with operator-supplied Markdown, and `web.security.expires` sets the RFC 9116 expiry (RFC 3339 or date; blank calculates one year ahead). `web.security.publish_pgp_key` only publishes an existing security keypair. `quotes --maintenance pgp generate` creates a keypair after operator authorization and enables publication; `quotes --maintenance pgp export public [path]` exports its public key; `quotes --maintenance pgp delete` requires a typed confirmation and disables publication.
+
+## Database maintenance recovery
+
+Self-healing retries database connection and schema migration failures while the HTTP listener and health endpoints remain available. A failed database leaves the server in maintenance status; writes and routes that need the database return `503`, while health endpoints report the reason and retry state. Responses include `Retry-After`, `X-Maintenance-Mode`, and `X-Maintenance-Reason` headers. The retry count resets when the process restarts.
+
+Configure retry policy in `yaml.d/maintenance.yml`:
+
+```yaml
+server:
+  maintenance:
+    self_healing:
+      retry_interval: 30s
+      max_attempts: 0
+    notify:
+      on_enter: true
+      on_exit: true
+```
+
+`max_attempts: 0` retries indefinitely. A positive value stops retrying when that many attempts fail; health then reports `exhausted: true` and an operator must fix the underlying issue and restart the service. The health object includes the failure reason, safe operator guidance, maintenance start time, attempt count, and last and next retry timestamps.
+
+`notify.on_enter` and `notify.on_exit` control the corresponding email notices. Notices go to `server.contact.admin.email` only when SMTP is enabled. Reaching the retry limit sends one operator-action notice when SMTP is enabled, regardless of those two toggles.
 
 Only `*.yml` and `*.yaml` regular files are loaded (internal symlinks are allowed). Hidden files, backups, other extensions, and subdirectories are ignored. Files `server.yml`, `secrets.yml`, and every drop-in use mode `0600`; `yaml.d/` uses `0700`. The server corrects modes at startup. A drop-in that remains group/world writable is ignored and logged. The watcher reloads `server.yml`, `yaml.d/`, `secrets.yml`, and `assets/`; invalid individual values fall back to defaults, and an unparseable file keeps its last good copy.
 
@@ -243,6 +266,8 @@ The built-in scheduler persists state in the configured database; do not use cro
 ## Complete settings index
 
 This index covers every configuration key, its YAML value type, and its built-in default. `empty` means unset; secret values are intentionally omitted. Structured map and list defaults are summarized by item count. Platform-dependent paths are described by name rather than expanded for a particular machine. The legacy `web-ui`, `web-robots`, and `web-security` prefixes are shown for migration reference; use the canonical `server.branding` and `web.*` sections listed above for new configuration. For configuration examples and behavior, see the sections above.
+
+Metrics require per-service bearer tokens by default. Setting `server.metrics.auth.allow_unauthenticated: true` disables those checks for all metrics services and is permitted only when a network firewall restricts access to a trusted internal network; never use it on a publicly reachable server.
 
 | Setting | Type | Built-in default |
 |---|---|---|

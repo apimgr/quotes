@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log"
@@ -13,22 +17,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/logging"
 )
-
-var cspReportLimiter = struct {
-	sync.Mutex
-	entries map[string]cspReportWindow
-}{entries: make(map[string]cspReportWindow)}
-
-type cspReportWindow struct {
-	updated time.Time
-	tokens  float64
-}
 
 // cspPolicy builds the browser policy from the documented defaults and the
 // operator's per-directive append or replacement values.
@@ -159,31 +152,30 @@ func learnedCSPOrigins(r *http.Request) []string {
 	return origins
 }
 
-func cspReportHandler() http.HandlerFunc {
+func cspReportHandler(limiter *rateLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := config.Get().Web.CSP
 		name := r.PathValue("name")
-		if name == "" {
-			name = "csp"
-		}
 		if !validReportName(name) {
-			w.WriteHeader(http.StatusNoContent)
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "Report route not found", nil)
 			return
 		}
 		if name == "csp" && (!cfg.Enabled || !cfg.ReportsEnabled) {
-			http.NotFound(w, r)
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "CSP reports are disabled", nil)
 			return
 		}
-		if name == "nel" && !config.Get().Web.Headers.NEL.Enabled {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if !allowCSPReport(clientIP(r), config.Get().Web.Reports) || (name == "csp" && !sampleCSPReport(cfg.ReportsSampleRate)) {
-			w.WriteHeader(http.StatusNoContent)
+		allowed, retryAfter := allowSecurityReport(r.Context(), limiter, clientIP(r), config.Get().Web.Reports)
+		if !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(retryAfter.Seconds()))))
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		mediaType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
-		if mediaType != "application/csp-report" && mediaType != "application/reports+json" {
+		if (name == "csp" && mediaType != "application/csp-report") || (name != "csp" && mediaType != "application/reports+json") {
+			writeError(w, r, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Unsupported report media type", nil)
+			return
+		}
+		if name == "csp" && !sampleCSPReport(cfg.ReportsSampleRate) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -192,31 +184,101 @@ func cspReportHandler() http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		var payload any
-		if json.Unmarshal(body, &payload) != nil {
+		if !validReportPayload(name, body) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if logger := requestLogger(r); logger != nil {
-			event := "security." + name + "_report"
+			event := "security.browser_report"
 			if name == "csp" {
 				event = "security.csp_violation"
 			}
-			if err := logger.Log(logging.KindSecurity, logging.Event{Level: "warn", Message: event, Fields: map[string]any{"event": event, "ip": clientIP(r), "report": payload}}); err != nil {
-				log.Printf("CSP report security log write failed: %v", err)
+			count := 1
+			if name != "csp" {
+				var reports []json.RawMessage
+				_ = json.Unmarshal(body, &reports)
+				count = len(reports)
+			}
+			if err := logger.Log(logging.KindSecurity, logging.Event{Level: "warn", Message: event, Fields: map[string]any{"event": event, "route": name, "media_type": mediaType, "count": count, "client_ip": clientIP(r)}}); err != nil {
+				log.Printf("Security report audit write failed: %v", err)
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
+func validReportPayload(name string, body []byte) bool {
+	if name == "csp" {
+		var payload map[string]json.RawMessage
+		var report map[string]json.RawMessage
+		if json.Unmarshal(body, &payload) != nil || len(payload) != 1 {
+			return false
+		}
+		raw, ok := payload["csp-report"]
+		return ok && json.Unmarshal(raw, &report) == nil && report != nil
+	}
+	var reports []json.RawMessage
+	if json.Unmarshal(body, &reports) != nil || len(reports) == 0 {
+		return false
+	}
+	for _, raw := range reports {
+		var report map[string]json.RawMessage
+		if json.Unmarshal(raw, &report) != nil || report == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func validReportName(name string) bool {
 	switch name {
-	case "csp", "default", "nel", "deprecation", "intervention", "crash":
+	case "csp", "default", "nel":
 		return true
 	default:
 		return false
 	}
+}
+
+func allowSecurityReport(ctx context.Context, limiter *rateLimiter, ip string, cfg config.ReportsConfig) (bool, time.Duration) {
+	if cfg.RateLimitPerMinute < 1 {
+		cfg.RateLimitPerMinute = 60
+	}
+	if cfg.RateLimitPerIPBurst < 1 {
+		cfg.RateLimitPerIPBurst = 10
+	}
+	if limiter == nil || len(limiter.identitySecret) == 0 {
+		return false, time.Minute
+	}
+	secret := limiter.identitySecret
+	makeKey := func(class string) string {
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(class + "\x00" + ip))
+		return "hmac:" + hex.EncodeToString(mac.Sum(nil))
+	}
+	now := time.Now().UTC()
+	retention := time.Hour
+	checks := []struct {
+		class  string
+		limit  int
+		window time.Duration
+	}{
+		{"reports_minute", cfg.RateLimitPerMinute, time.Minute},
+		{"reports_burst", cfg.RateLimitPerIPBurst, 10 * time.Second},
+	}
+	allowed := true
+	var retry time.Duration
+	for _, check := range checks {
+		var ok bool
+		var wait time.Duration
+		ok, wait, _ = limiter.allowRequest(ctx, makeKey(check.class), config.RateLimitBucketConfig{Requests: check.limit, Window: int(check.window.Seconds())}, retention, now)
+		if !ok {
+			allowed = false
+			if wait > retry {
+				retry = wait
+			}
+		}
+	}
+	return allowed, retry
 }
 
 func setReportingHeaders(w http.ResponseWriter, r *http.Request, cfg *config.Config) {
@@ -273,44 +335,4 @@ func sampleCSPReport(rate float64) bool {
 		value = value<<8 | uint64(b)
 	}
 	return float64(value)/float64(^uint64(0)) < rate
-}
-
-func allowCSPReport(ip string, cfg config.ReportsConfig) bool {
-	now := time.Now()
-	perMinute := cfg.RateLimitPerMinute
-	burst := cfg.RateLimitPerIPBurst
-	if perMinute < 1 {
-		perMinute = 60
-	}
-	if burst < 1 {
-		burst = 10
-	}
-	cspReportLimiter.Lock()
-	defer cspReportLimiter.Unlock()
-	window, ok := cspReportLimiter.entries[ip]
-	if !ok {
-		window = cspReportWindow{updated: now, tokens: float64(burst)}
-	}
-	if len(cspReportLimiter.entries) >= 4096 {
-		for address, entry := range cspReportLimiter.entries {
-			if now.Sub(entry.updated) >= time.Minute {
-				delete(cspReportLimiter.entries, address)
-			}
-		}
-		if _, exists := cspReportLimiter.entries[ip]; !exists && len(cspReportLimiter.entries) >= 4096 {
-			return false
-		}
-	}
-	window.tokens += now.Sub(window.updated).Seconds() * float64(perMinute) / 60
-	if window.tokens > float64(burst) {
-		window.tokens = float64(burst)
-	}
-	window.updated = now
-	if window.tokens < 1 {
-		cspReportLimiter.entries[ip] = window
-		return false
-	}
-	window.tokens--
-	cspReportLimiter.entries[ip] = window
-	return true
 }

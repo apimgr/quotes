@@ -6,6 +6,14 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
+  "format": {
+    "date": "02/01/2006",
+    "time": "15:04",
+    "datetime": "02/01/2006 15:04",
+    "am": "AM",
+    "pm": "PM",
+    "digits": "0123456789"
+  },
   "common": {
     "save": "Enregistrer",
     "cancel": "Annuler",
@@ -1471,6 +1479,7 @@
       "error_restore_executable": "Impossible de remplacer l’exécutable de la CLI à {path} ({error}) ou de restaurer l’exécutable d’origine.",
       "error_locate_updated": "Impossible de localiser l’exécutable mis à jour de la CLI.",
       "error_no_compatible_update": "Aucune mise à jour compatible avec la version {minimum} n’est disponible.",
+      "major_version_mismatch": "La version {client} de la CLI et la version {server} du serveur ont des versions majeures différentes.",
       "error_read_choice": "Impossible de lire le choix de mise à jour.",
       "error_replace_executable": "Impossible de remplacer l’exécutable par la mise à jour.",
       "error_save_update": "Impossible d’enregistrer la mise à jour.",
@@ -1803,6 +1812,16 @@
     "api_name": "API Quotes"
   },
   "email": {
+    "maintenance_events": {
+      "entered": "Le serveur est passé en mode maintenance",
+      "exited": "Le serveur est sorti du mode maintenance après rétablissement",
+      "exhausted": "Toutes les tentatives automatiques de rétablissement de la base de données sont épuisées"
+    },
+    "maintenance_actions": {
+      "retrying": "Le rétablissement automatique va réessayer. Aucune action n’est requise pour le moment.",
+      "recovered": "La base de données a été rétablie et le fonctionnement normal a repris.",
+      "operator_required": "Une intervention est nécessaire. Corrigez le problème de base de données, puis redémarrez le service."
+    },
     "errors": {
       "invalid_name": "Le e-mail template nom est invalide.",
       "unknown_template": "Unknown e-mail template: {name}.",
@@ -1821,6 +1840,10 @@
       "security_alert": {
         "subject": "{app_name} : alerte de sécurité {event}",
         "body": "Un événement de sécurité a été signalé pour {app_name}.\nÉvénement : {event}\nAdresse IP source : {ip}\n\n{details}\n\nSite : {app_url}\nHeure : {timestamp}"
+      },
+      "security_report_status": {
+        "subject": "État du rapport de sécurité - {app_name}",
+        "body": "L’état du rapport de sécurité {tracking_id} est maintenant {status}.\n\n{app_name}"
       },
       "backup_complete": {
         "subject": "{app_name} : sauvegarde terminée",
@@ -1861,6 +1884,10 @@
       "database_error": {
         "subject": "{app_name} : erreur de base de données",
         "body": "Une erreur de base de données persiste depuis {since}.\nErreur : {error}\n\n{app_name}\n{app_url}"
+      },
+      "maintenance_notice": {
+        "subject": "{app_name} : {event}",
+        "body": "{event}.\nMotif : {reason}\nDurée : {duration}\nTentatives : {attempts}\n\n{action}\n\n{app_name}\n{app_url}"
       },
       "update_available": {
         "subject": "{app_name} : mise à jour {new_version} disponible",

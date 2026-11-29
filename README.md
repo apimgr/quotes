@@ -14,6 +14,7 @@ The browser and CLI support six languages: English, Spanish, French, Arabic, Ger
 
 - Browse and filter quotes in a server-rendered web interface.
 - Read quotes through the versioned REST API and GraphQL endpoint.
+- Inspect server readiness and database maintenance recovery through the health endpoints.
 - Use interactive, locally hosted Swagger UI and GraphiQL pages.
 - Connect an MCP client with its own linked Bearer token; the operator can use `server.token` for their own MCP tooling.
 - Submit abuse, DMCA, privacy, or security reports without creating an account.

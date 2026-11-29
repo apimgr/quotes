@@ -6,6 +6,14 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
+  "format": {
+    "date": "02/01/2006",
+    "time": "15:04",
+    "datetime": "02/01/2006 15:04",
+    "am": "AM",
+    "pm": "PM",
+    "digits": "0123456789"
+  },
   "common": {
     "save": "Salva",
     "cancel": "Annulla",
@@ -1482,6 +1490,7 @@
       "error_restore_executable": "Impossibile sostituire l’eseguibile della CLI in {path} ({error}) o ripristinare l’eseguibile originale.",
       "error_locate_updated": "Impossibile trovare l’eseguibile aggiornato della CLI.",
       "error_no_compatible_update": "Non è disponibile un aggiornamento compatibile con la versione {minimum}.",
+      "major_version_mismatch": "La versione {client} della CLI e la versione {server} del server hanno versioni principali diverse.",
       "error_read_choice": "Impossibile leggere la scelta di aggiornamento.",
       "error_replace_executable": "Impossibile sostituire l’eseguibile con l’aggiornamento.",
       "error_save_update": "Impossibile salvare l’aggiornamento.",
@@ -1814,6 +1823,16 @@
     "api_name": "API Quotes"
   },
   "email": {
+    "maintenance_events": {
+      "entered": "Il server è entrato in modalità manutenzione",
+      "exited": "Il server è uscito dalla modalità manutenzione dopo il ripristino",
+      "exhausted": "I tentativi automatici di ripristino del database sono esauriti"
+    },
+    "maintenance_actions": {
+      "retrying": "Il ripristino automatico riproverà. Per ora non è necessario intervenire.",
+      "recovered": "Il database è stato ripristinato e il funzionamento normale è ripreso.",
+      "operator_required": "È necessario l’intervento dell’operatore. Risolvi il problema del database e riavvia il servizio."
+    },
     "errors": {
       "invalid_name": "Il e-mail template nome è non valido.",
       "unknown_template": "Unknown e-mail template: {name}.",
@@ -1832,6 +1851,10 @@
       "security_alert": {
         "subject": "{app_name}: avviso di sicurezza {event}",
         "body": "È stato segnalato un evento di sicurezza per {app_name}.\nEvento: {event}\nIP sorgente: {ip}\n\n{details}\n\nSito: {app_url}\nOra: {timestamp}"
+      },
+      "security_report_status": {
+        "subject": "Stato del rapporto di sicurezza - {app_name}",
+        "body": "Lo stato del rapporto di sicurezza {tracking_id} è ora {status}.\n\n{app_name}"
       },
       "backup_complete": {
         "subject": "{app_name}: backup completato",
@@ -1872,6 +1895,10 @@
       "database_error": {
         "subject": "{app_name}: errore del database",
         "body": "Un errore del database persiste da {since}.\nErrore: {error}\n\n{app_name}\n{app_url}"
+      },
+      "maintenance_notice": {
+        "subject": "{app_name}: {event}",
+        "body": "{event}.\nMotivo: {reason}\nDurata: {duration}\nTentativi: {attempts}\n\n{action}\n\n{app_name}\n{app_url}"
       },
       "update_available": {
         "subject": "{app_name}: aggiornamento {new_version} disponibile",

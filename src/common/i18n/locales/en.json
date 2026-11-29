@@ -6,6 +6,14 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
+  "format": {
+    "date": "01/02/2006",
+    "time": "3:04 PM",
+    "datetime": "01/02/2006 3:04 PM",
+    "am": "AM",
+    "pm": "PM",
+    "digits": "0123456789"
+  },
   "common": {
     "save": "Save",
     "cancel": "Cancel",
@@ -1471,6 +1479,7 @@
       "error_restore_executable": "Could not replace the CLI executable at {path} ({error}) or restore the original executable.",
       "error_locate_updated": "Could not locate the updated CLI executable.",
       "error_no_compatible_update": "No update compatible with version {minimum} is available.",
+      "major_version_mismatch": "CLI version {client} and server version {server} use different major versions.",
       "error_read_choice": "Could not read update choice.",
       "error_replace_executable": "Could not replace executable with update.",
       "error_save_update": "Could not save update.",
@@ -1803,6 +1812,16 @@
     "api_name": "Quotes API"
   },
   "email": {
+    "maintenance_events": {
+      "entered": "Server entered maintenance mode",
+      "exited": "Server recovered from maintenance mode",
+      "exhausted": "Automatic database recovery attempts are exhausted"
+    },
+    "maintenance_actions": {
+      "retrying": "Automatic recovery is retrying. No action is required yet.",
+      "recovered": "The database recovered and normal operation resumed.",
+      "operator_required": "Operator action is required. Fix the database issue, then restart the service."
+    },
     "errors": {
       "invalid_name": "The email template name is invalid.",
       "unknown_template": "Unknown email template: {name}.",
@@ -1821,6 +1840,10 @@
       "security_alert": {
         "subject": "{app_name} security alert: {event}",
         "body": "A security event was reported for {app_name}.\nEvent: {event}\nSource IP: {ip}\n\n{details}\n\nSite: {app_url}\nTime: {timestamp}"
+      },
+      "security_report_status": {
+        "subject": "Security Report Status - {app_name}",
+        "body": "The status of security report {tracking_id} is now {status}.\n\n{app_name}"
       },
       "backup_complete": {
         "subject": "{app_name} backup completed",
@@ -1861,6 +1884,10 @@
       "database_error": {
         "subject": "{app_name} database error",
         "body": "A database error has persisted since {since}.\nError: {error}\n\n{app_name}\n{app_url}"
+      },
+      "maintenance_notice": {
+        "subject": "{app_name}: {event}",
+        "body": "{event}.\nReason: {reason}\nDuration: {duration}\nAttempts: {attempts}\n\n{action}\n\n{app_name}\n{app_url}"
       },
       "update_available": {
         "subject": "{app_name} update available: {new_version}",

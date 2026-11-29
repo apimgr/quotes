@@ -377,12 +377,12 @@ func operatorVariablesForRequest(r *http.Request) map[string]string {
 	if projectVersion == "" {
 		projectVersion = currentBuildStamp(r)
 	}
-	buildDatetime := formatOperatorBuildDatetime(runtimeValues.BuildDatetime)
+	buildDatetime := formatOperatorBuildDatetime(r, runtimeValues.BuildDatetime)
 	if buildDatetime == "" {
 		buildDatetime = "N/A"
 	}
 	return map[string]string{
-		"current_year":    fmt.Sprintf("%d", time.Now().Year()),
+		"current_year":    fmt.Sprintf("%d", time.Now().UTC().Year()),
 		"project_name":    paths.ProjectName,
 		"project_org":     paths.OrgName,
 		"project_version": projectVersion,
@@ -392,13 +392,13 @@ func operatorVariablesForRequest(r *http.Request) map[string]string {
 	}
 }
 
-func formatOperatorBuildDatetime(value string) string {
+func formatOperatorBuildDatetime(r *http.Request, value string) string {
 	if strings.TrimSpace(value) == "" || strings.EqualFold(strings.TrimSpace(value), "n/a") {
 		return ""
 	}
 	for _, layout := range []string{time.RFC3339, time.RFC3339Nano, "January 02, 2006 at 15:04:05 MST"} {
 		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed.Local().Format("January 02, 2006 at 15:04:05 MST")
+			return i18n.FormatTime(r, parsed, languageFor(r))
 		}
 	}
 	return ""

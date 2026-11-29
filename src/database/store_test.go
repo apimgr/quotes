@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -98,6 +99,148 @@ func TestOpenSQLiteCreatesSchemaAndStableSecrets(t *testing.T) {
 	if !equalBytes(first, second) {
 		t.Fatal("application secret changed after reopening the database")
 	}
+}
+
+func TestOpenSQLiteBackfillsLegacySecurityReportIdentifierWindow(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`CREATE TABLE security_reports (tracking_id VARCHAR(32) PRIMARY KEY, severity VARCHAR(16) NOT NULL DEFAULT 'low', component VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(16) NOT NULL DEFAULT 'received', body_enc BLOB NOT NULL DEFAULT X'', body_alg VARCHAR(16) NOT NULL DEFAULT 'AES-256-GCM', contact_enc BLOB, credit_pref VARCHAR(8) NOT NULL DEFAULT 'no', credit_name VARCHAR(100), researcher_comment TEXT NOT NULL DEFAULT '', disclosure_date DATE, cve_requested BOOLEAN NOT NULL DEFAULT FALSE, token_hash VARCHAR(64) NOT NULL DEFAULT '', token_last_used DATE, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, closed_at TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	createdAt := time.Date(2026, 11, 28, 7, 30, 0, 0, time.UTC)
+	if _, err := legacy.Exec(`INSERT INTO security_reports(tracking_id,created_at) VALUES(?,?)`, "sec_legacy", createdAt.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLite(databasePath, Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	reader, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int64
+	if err := reader.QueryRow(`SELECT id_window FROM security_reports WHERE tracking_id=?`, "sec_legacy").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(math.Floor(float64(createdAt.Unix()) / 172800))
+	if got != want {
+		t.Fatalf("migrated identifier window = %d, want %d", got, want)
+	}
+}
+
+func TestOpenSQLiteKeepsUnparseableSecurityReportMigrationInMaintenance(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "legacy-unparseable.db")
+	legacy, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`CREATE TABLE security_reports (tracking_id VARCHAR(32) PRIMARY KEY, severity VARCHAR(16) NOT NULL DEFAULT 'low', component VARCHAR(255) NOT NULL DEFAULT '', status VARCHAR(16) NOT NULL DEFAULT 'received', body_enc BLOB NOT NULL DEFAULT X'', body_alg VARCHAR(16) NOT NULL DEFAULT 'AES-256-GCM', contact_enc BLOB, credit_pref VARCHAR(8) NOT NULL DEFAULT 'no', credit_name VARCHAR(100), researcher_comment TEXT NOT NULL DEFAULT '', disclosure_date DATE, cve_requested BOOLEAN NOT NULL DEFAULT FALSE, token_hash VARCHAR(64) NOT NULL DEFAULT '', token_last_used DATE, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, closed_at TIMESTAMP)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO security_reports(tracking_id,created_at) VALUES(?,?)`, "sec_bad_time", "not-a-timestamp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenSQLite(databasePath, Pool{})
+	if err != nil {
+		t.Fatalf("open should continue with a deferred migration: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	info, ok := store.SchemaMaintenance()
+	if !ok || info.Reason != "database_migration" || info.Attempts != 1 || info.Message == "" {
+		t.Fatalf("schema maintenance state = %#v, present=%t", info, ok)
+	}
+	if err := store.EnsureSchema(context.Background()); err == nil {
+		t.Fatal("unparseable migration unexpectedly succeeded on retry")
+	}
+	info, ok = store.SchemaMaintenance()
+	if !ok || info.Attempts != 2 {
+		t.Fatalf("schema retry state = %#v, present=%t", info, ok)
+	}
+}
+
+func TestRecoverReopensStableStoreInPlace(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "recovered.db")
+	store := &Store{reopen: func() (*Store, error) { return OpenSQLite(databasePath, Pool{}) }}
+	store.setConnectionMaintenance()
+	store.SetSelfHealingPolicy(10*time.Second, 3)
+	if err := store.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover() = %v", err)
+	}
+	if _, pending := store.SchemaMaintenance(); pending {
+		t.Fatal("recovered store remains in maintenance")
+	}
+	reader, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Ping(); err != nil {
+		t.Fatalf("recovered store cannot ping: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeDatabaseFailuresEnterMaintenanceWithoutCountingRetries(t *testing.T) {
+	t.Run("read", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "read.db")
+		store, err := OpenConfiguredForServer("sqlite", path, "", Pool{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		store.connectionMu.RLock()
+		read := store.read
+		store.connectionMu.RUnlock()
+		if err := read.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Read(context.Background()); err == nil {
+			t.Fatal("Read() succeeded with a closed database")
+		}
+		info, ok := store.SchemaMaintenance()
+		if !ok || info.Reason != "database_connection" || info.Attempts != 0 {
+			t.Fatalf("maintenance state = %#v, present=%t", info, ok)
+		}
+		if err := store.Recover(context.Background()); err != nil {
+			t.Fatalf("Recover() = %v", err)
+		}
+		if _, pending := store.SchemaMaintenance(); pending {
+			t.Fatal("recovered database remains in maintenance")
+		}
+	})
+	t.Run("write", func(t *testing.T) {
+		store, err := OpenConfiguredForServer("sqlite", filepath.Join(t.TempDir(), "write.db"), "", Pool{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		store.connectionMu.RLock()
+		write := store.write
+		store.connectionMu.RUnlock()
+		if err := write.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Write(context.Background(), func(*sql.Tx) error { return nil }); err == nil {
+			t.Fatal("Write() succeeded with a closed database")
+		}
+		info, ok := store.SchemaMaintenance()
+		if !ok || info.Reason != "database_connection" || info.Attempts != 0 {
+			t.Fatalf("maintenance state = %#v, present=%t", info, ok)
+		}
+	})
 }
 
 func TestOpenSQLiteAddsTokenScopesToExistingSchema(t *testing.T) {

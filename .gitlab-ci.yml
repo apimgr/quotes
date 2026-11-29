@@ -81,7 +81,7 @@ workflow-policy:
     - |
       bad=$(grep -RnE '^[[:space:]]*uses:' .github/ .gitea/ .forgejo/ 2>/dev/null | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)
       if [ -n "$bad" ]; then echo "unpinned actions found:"; echo "$bad"; exit 1; fi
-      bad_images=$(grep -nE 'trufflesecurity/trufflehog:|docker(:|/)|aquasec/trivy:|registry\.gitlab\.com/gitlab-org/release-cli:' .gitlab-ci.yml | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+      bad_images=$(grep -nE '^[[:space:]]*(image:|name:)[[:space:]].*(trufflesecurity/trufflehog:|docker(:|/)|aquasec/trivy:|registry\.gitlab\.com/gitlab-org/release-cli:)' .gitlab-ci.yml | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
       if [ -n "$bad_images" ]; then echo "ERROR: GitLab CI images must be pinned by sha256 digest"; echo "$bad_images"; exit 1; fi
 
 vuln-scan:

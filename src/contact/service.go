@@ -887,6 +887,51 @@ func (s *Service) encrypt(plain []byte) ([]byte, error) {
 	return aead.Seal(nonce, nonce, plain, nil), nil
 }
 
+// SecurityReportRecipient decrypts only the researcher's email address for a status notice.
+func SecurityReportRecipient(ctx context.Context, store Store, trackingID string, encryptionKey []byte) (string, error) {
+	if store == nil || len(encryptionKey) != 32 {
+		return "", errors.New("security report contact is unavailable")
+	}
+	read, err := store.Read(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read security report contact: %w", err)
+	}
+	var ciphertext []byte
+	query := `SELECT contact_enc FROM security_reports WHERE tracking_id=?`
+	if mapper, ok := store.(interface{ MapObjectNames(string) string }); ok {
+		query = mapper.MapObjectNames(query)
+	}
+	if err := read.QueryRowContext(ctx, query, trackingID).Scan(&ciphertext); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read security report contact: %w", err)
+	}
+	if len(ciphertext) == 0 {
+		return "", nil
+	}
+	block, err := aes.NewCipher(encryptionKey)
+	if err != nil {
+		return "", errors.New("decrypt security report contact")
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil || len(ciphertext) < aead.NonceSize() {
+		return "", errors.New("decrypt security report contact")
+	}
+	nonce, sealed := ciphertext[:aead.NonceSize()], ciphertext[aead.NonceSize():]
+	plain, err := aead.Open(nil, nonce, sealed, nil)
+	if err != nil {
+		return "", errors.New("decrypt security report contact")
+	}
+	var contact struct {
+		Email string `json:"email"`
+	}
+	if err := json.Unmarshal(plain, &contact); err != nil {
+		return "", errors.New("decode security report contact")
+	}
+	return strings.TrimSpace(contact.Email), nil
+}
+
 func (s *Service) sign(key []byte, text string) string {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(text))

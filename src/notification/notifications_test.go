@@ -262,6 +262,25 @@ func TestPreviewTemplatesValidatesAndRendersEveryEmbeddedTemplate(t *testing.T) 
 	}
 }
 
+func TestSecurityReportStatusTemplateContainsOnlyTrackingAndStatus(t *testing.T) {
+	notifier := &Notifier{cfg: Config{AppName: "Quotes"}}
+	message, err := notifier.Render("security_report_status", map[string]string{
+		"tracking_id": "sec_abc123",
+		"status":      "triaged",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(message.Subject, "Security Report Status - Quotes") || !strings.Contains(message.Plain, "sec_abc123") || !strings.Contains(message.Plain, "triaged") {
+		t.Fatalf("status notification omitted required data: %#v", message)
+	}
+	for _, forbidden := range []string{"report body", "researcher email", "component", "severity", "comment"} {
+		if strings.Contains(strings.ToLower(message.Plain), forbidden) {
+			t.Errorf("status notification includes forbidden report content %q", forbidden)
+		}
+	}
+}
+
 func TestLocalizedEmailDefaultsRenderForEveryLocale(t *testing.T) {
 	sample := map[string]string{"app_name": "Quotes test", "fqdn": "quotes.example.test", "app_url": "https://quotes.example.test"}
 	for _, language := range i18n.Languages() {
