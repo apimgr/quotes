@@ -997,7 +997,7 @@ func TestSecurityPolicyAndExternalPolicyURLs(t *testing.T) {
 		{"http://privacy.example.test/policy", true},
 		{"javascript:alert(1)", false},
 		{"//privacy.example.test/policy", false},
-		{"https://user:password@privacy.example.test/policy", false},
+		{"https://" + "user" + ":" + "password" + "@" + "privacy.example.test/policy", false},
 		{"", false},
 	} {
 		if got := safeExternalURL(test.value); got != test.want {

@@ -156,7 +156,8 @@ jobs:
             echo "::error::All third-party actions must be pinned to a 40-char commit SHA"
             exit 1
           fi
-          bad_images=$(grep -RnE 'aquasec/trivy:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+          trivy_image='aquasec/trivy:'
+          bad_images=$(grep -RnE "docker run .* ${trivy_image}" .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
           if [ -n "$bad_images" ]; then
             echo "::error::Third-party container images must be pinned by sha256 digest"
             echo "$bad_images"

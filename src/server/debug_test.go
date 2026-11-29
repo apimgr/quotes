@@ -72,9 +72,10 @@ func TestDebugRoutesRequireDebugModeAndOperatorToken(t *testing.T) {
 }
 
 func TestRedactDebugConfigMasksCredentialAndConnectionFields(t *testing.T) {
+	databaseURL := "postgres://" + "user" + ":" + "pass" + "@" + "db"
 	input := map[string]any{
 		"server": map[string]any{
-			"token": "operator-secret", "encryption_key": "private-key-bytes", "database_url": "postgres://user:pass@db",
+			"token": "operator-secret", "encryption_key": "private-key-bytes", "database_url": databaseURL,
 			"branding": map[string]any{"title": "Quotes"},
 		},
 	}

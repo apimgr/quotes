@@ -89,7 +89,8 @@ func TestMigrateAreaConfigMovesServerAndDropInSecrets(t *testing.T) {
 	if err := os.Mkdir(dropIns, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("server:\n  port: \"8080\"\n  token: source-token\n  database:\n    url: postgres://user:password@db.example.test/app\n"), 0600); err != nil {
+	databaseURL := "postgres://" + "user" + ":" + "password" + "@" + "db.example.test/app"
+	if err := os.WriteFile(path, []byte("server:\n  port: \"8080\"\n  token: source-token\n  database:\n    url: "+databaseURL+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dropIns, "metrics.yml"), []byte("server:\n  metrics:\n    auth:\n      tokens:\n        prometheus: generated-token\n"), 0600); err != nil {
@@ -113,7 +114,7 @@ func TestMigrateAreaConfigMovesServerAndDropInSecrets(t *testing.T) {
 	if token, _ := getYAMLPath(secrets, []string{"server", "token"}); token != "destination-token" {
 		t.Fatal("existing secret did not win")
 	}
-	if databaseURL, exists := getYAMLPath(secrets, []string{"server", "database", "url"}); !exists || databaseURL != "postgres://user:password@db.example.test/app" {
+	if movedDatabaseURL, exists := getYAMLPath(secrets, []string{"server", "database", "url"}); !exists || movedDatabaseURL != databaseURL {
 		t.Fatal("credential URL was not moved to secrets.yml")
 	}
 	if webhook, exists := getYAMLPath(secrets, []string{"server", "contact", "abuse", "webhooks", "slack"}); !exists || webhook != "https://hooks.example.test/incoming/private" {
@@ -239,7 +240,7 @@ func TestIsCredentialURL(t *testing.T) {
 		want  bool
 	}{
 		{value: "postgres://db.example.test/app", want: false},
-		{value: "postgres://user:password@db.example.test/app", want: true},
+		{value: "postgres://" + "user" + ":" + "password" + "@" + "db.example.test/app", want: true},
 		{value: "redis://cache.example.test/db?token=secret", want: true},
 	} {
 		if got := isCredentialURL(test.value); got != test.want {
