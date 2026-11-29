@@ -3,6 +3,7 @@ package paths
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -11,7 +12,7 @@ func TestDirectoryHelpers(t *testing.T) {
 		t.Skip("container detection depends on test runtime")
 	}
 	dirs := GetDirectories()
-	if dirs.Config != "/config" || dirs.Data != "/data" || dirs.Logs != "/logs" {
+	if dirs.Config != "/config/quotes" || dirs.Data != "/data/quotes" || dirs.Logs != "/data/log/quotes" {
 		t.Fatalf("container directories = %#v", dirs)
 	}
 	root := t.TempDir()
@@ -31,7 +32,7 @@ func TestDirectoryHelpers(t *testing.T) {
 	if info, err := os.Stat(extra); err != nil || !info.IsDir() {
 		t.Fatalf("extra directory: %v", err)
 	}
-	if GetBackupDir() != "/mnt/Backups/apimgr/quotes" {
+	if GetBackupDir() != "/data/backups/quotes" {
 		t.Fatalf("backup directory = %q", GetBackupDir())
 	}
 }
@@ -40,6 +41,65 @@ func TestDefaultDirs(t *testing.T) {
 	cfg, data, logs := GetDefaultDirs("demo")
 	if cfg == "" || data == "" || logs == "" {
 		t.Fatalf("empty default directories: %q %q %q", cfg, data, logs)
+	}
+}
+
+func TestSafeDirPathPreservesAbsoluteAndRejectsUnsafeInput(t *testing.T) {
+	clean, err := SafeDirPath("/var/lib/apimgr/quotes")
+	if err != nil || clean != filepath.Clean("/var/lib/apimgr/quotes") {
+		t.Fatalf("absolute path = %q, %v", clean, err)
+	}
+	if clean, err := SafeDirPath("relative/path"); err != nil || clean != filepath.Clean("relative/path") {
+		t.Fatalf("relative path = %q, %v", clean, err)
+	}
+	for _, input := range []string{"", "../outside", "nested/../outside", "bad\npath", "bad\x00path"} {
+		if _, err := SafeDirPath(input); err == nil {
+			t.Errorf("SafeDirPath accepted %q", input)
+		}
+	}
+}
+
+func TestPIDFileLifecycleAndCorruptFileCleanup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "quotes.pid")
+	if err := AcquirePIDFile(""); err == nil {
+		t.Fatal("empty PID path was accepted")
+	}
+	if err := AcquirePIDFile(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != strconv.Itoa(os.Getpid())+"\n" {
+		t.Fatalf("PID file contents = %q, %v", data, err)
+	}
+	if live, pid, err := CheckPIDFile(path); err != nil || live || pid != 0 {
+		t.Fatalf("non-Quotes test process should be treated as stale: (%t, %d, %v)", live, pid, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stale PID file was not removed: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("not-a-pid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if live, pid, err := CheckPIDFile(path); err != nil || live || pid != 0 {
+		t.Fatalf("corrupt PID file result = (%t, %d, %v)", live, pid, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt PID file was not removed: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemovePIDFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemovePIDFile(path); err != nil {
+		t.Fatalf("removing absent PID file should be harmless: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemovePIDFile(path); err == nil {
+		t.Fatal("PID file owned by another process was removed")
 	}
 }
 
@@ -76,18 +136,160 @@ func TestDefaultDirsForOperatingSystems(t *testing.T) {
 	}
 
 	config, data, logs = defaultDirsForOS("demo", "darwin", false, "/Users/user", getenv)
-	if config != "/Users/user/.config/apimgr/demo" || data != "/Users/user/.local/share/apimgr/demo" || logs != "/Users/user/.local/share/apimgr/demo/logs" {
+	if config != "/Users/user/Library/Application Support/apimgr/demo" || data != config || logs != "/Users/user/Library/Logs/apimgr/demo" {
 		t.Fatalf("user macOS directories = %q %q %q", config, data, logs)
 	}
 
 	values["XDG_CONFIG_HOME"], values["XDG_DATA_HOME"] = "/tmp/config", "/tmp/data"
 	config, data, logs = defaultDirsForOS("demo", "linux", false, "/home/user", getenv)
-	if config != "/tmp/config/apimgr/demo" || data != "/tmp/data/apimgr/demo" || logs != "/tmp/data/apimgr/demo/logs" {
+	if config != "/tmp/config/apimgr/demo" || data != "/tmp/data/apimgr/demo" || logs != "/home/user/.local/log/apimgr/demo" {
 		t.Fatalf("XDG Linux directories = %q %q %q", config, data, logs)
 	}
 	values["XDG_CONFIG_HOME"], values["XDG_DATA_HOME"] = "", ""
 	config, data, logs = defaultDirsForOS("demo", "linux", false, "/home/user", getenv)
-	if config != "/home/user/.config/apimgr/demo" || data != "/home/user/.local/share/apimgr/demo" || logs != "/home/user/.local/share/apimgr/demo/logs" {
+	if config != "/home/user/.config/apimgr/demo" || data != "/home/user/.local/share/apimgr/demo" || logs != "/home/user/.local/log/apimgr/demo" {
 		t.Fatalf("default Linux directories = %q %q %q", config, data, logs)
+	}
+}
+
+func TestDirectoryLayoutForRemainingPlatforms(t *testing.T) {
+	getenv := func(string) string { return "" }
+	for _, test := range []struct {
+		name       string
+		goos       string
+		privileged bool
+		wantConfig string
+		wantData   string
+		wantBackup string
+	}{
+		{name: "macOS administrator", goos: "darwin", privileged: true, wantConfig: "/Library/Application Support/apimgr/demo", wantData: "/Library/Application Support/apimgr/demo/data", wantBackup: "/Library/Backups/apimgr/demo"},
+		{name: "BSD administrator", goos: "freebsd", privileged: true, wantConfig: "/usr/local/etc/apimgr/demo", wantData: "/var/db/apimgr/demo", wantBackup: "/var/backups/apimgr/demo"},
+		{name: "macOS user", goos: "darwin", wantConfig: "/Users/demo/Library/Application Support/apimgr/demo", wantData: "/Users/demo/Library/Application Support/apimgr/demo", wantBackup: "/Users/demo/Library/Backups/apimgr/demo"},
+		{name: "BSD user fallback", goos: "freebsd", wantConfig: "/Users/demo/.config/apimgr/demo", wantData: "/Users/demo/.local/share/apimgr/demo", wantBackup: "/Users/demo/.local/share/Backups/apimgr/demo"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dirs := directoriesForOS("demo", test.goos, test.privileged, "/Users/demo", getenv, false)
+			if dirs.Config != test.wantConfig || dirs.Data != test.wantData || dirs.Backup != test.wantBackup {
+				t.Fatalf("directories = %#v", dirs)
+			}
+		})
+	}
+	container := directoriesForOS("demo", "linux", true, "/root", getenv, true)
+	if container.Config != "/config/demo" || container.Data != "/data/demo" || container.Database != "/data/demo/db" || container.PID != "/data/demo/demo.pid" {
+		t.Fatalf("container directories = %#v", container)
+	}
+}
+
+func TestConfigureOverridesAndRejectsUnsafePaths(t *testing.T) {
+	directoryMu.Lock()
+	previous := resolvedDirectories
+	directoryMu.Unlock()
+	t.Cleanup(func() {
+		directoryMu.Lock()
+		resolvedDirectories = previous
+		directoryMu.Unlock()
+	})
+	if _, err := Configure(Overrides{Data: "../unsafe"}); err == nil {
+		t.Fatal("unsafe data override was accepted")
+	}
+	if _, err := Configure(Overrides{PID: "/"}); err == nil {
+		t.Fatal("directory path was accepted as a PID file")
+	}
+	root := t.TempDir()
+	dirs, err := Configure(Overrides{
+		Config: filepath.Join(root, "config"), Data: filepath.Join(root, "data"),
+		Cache: filepath.Join(root, "cache"), Logs: filepath.Join(root, "logs"),
+		Backup: filepath.Join(root, "backup"), PID: filepath.Join(root, "run", "quotes.pid"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dirs.Config, dirs.Data, dirs.Cache, dirs.Logs, dirs.Backup, dirs.PID} {
+		if !filepath.IsAbs(path) {
+			t.Errorf("configured path is not absolute: %q", path)
+		}
+	}
+	if dirs.Database != filepath.Join(dirs.Data, "db") || dirs.Security != filepath.Join(dirs.Data, "security") || dirs.SSL != filepath.Join(dirs.Config, "ssl") {
+		t.Fatalf("derived directories = %#v", dirs)
+	}
+}
+
+func TestConfigureDirectoryEnvironmentPrecedence(t *testing.T) {
+	directoryMu.Lock()
+	previous := resolvedDirectories
+	directoryMu.Unlock()
+	t.Cleanup(func() {
+		directoryMu.Lock()
+		resolvedDirectories = previous
+		directoryMu.Unlock()
+	})
+	root := t.TempDir()
+	for name, value := range map[string]string{
+		"CONFIG_DIR":   filepath.Join(root, "env-config"),
+		"DATA_DIR":     filepath.Join(root, "env-data"),
+		"LOG_DIR":      filepath.Join(root, "env-logs"),
+		"DATABASE_DIR": filepath.Join(root, "env-database"),
+		"BACKUP_DIR":   filepath.Join(root, "env-backups"),
+	} {
+		t.Setenv(name, value)
+	}
+	flagConfig := filepath.Join(root, "flag-config")
+	flagData := filepath.Join(root, "flag-data")
+	flagBackup := filepath.Join(root, "flag-backups")
+	dirs, err := Configure(Overrides{Config: flagConfig, Data: flagData, Backup: flagBackup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"config": flagConfig, "data": flagData, "logs": filepath.Join(root, "env-logs"),
+		"database": filepath.Join(root, "env-database"), "backup": flagBackup,
+		"ssl": filepath.Join(flagConfig, "ssl"), "security": filepath.Join(flagData, "security"),
+	}
+	got := map[string]string{
+		"config": dirs.Config, "data": dirs.Data, "logs": dirs.Logs,
+		"database": dirs.Database, "backup": dirs.Backup,
+		"ssl": dirs.SSL, "security": dirs.Security,
+	}
+	for name, path := range got {
+		absolute, absErr := filepath.Abs(want[name])
+		if absErr != nil {
+			t.Fatal(absErr)
+		}
+		if path != absolute {
+			t.Errorf("%s directory = %q, want %q", name, path, absolute)
+		}
+	}
+}
+
+func TestConfigureRejectsUnsafeDirectoryEnvironment(t *testing.T) {
+	directoryMu.Lock()
+	previous := resolvedDirectories
+	directoryMu.Unlock()
+	t.Cleanup(func() {
+		directoryMu.Lock()
+		resolvedDirectories = previous
+		directoryMu.Unlock()
+	})
+	t.Setenv("CONFIG_DIR", "../unsafe")
+	if _, err := Configure(Overrides{}); err == nil {
+		t.Fatal("unsafe CONFIG_DIR was accepted")
+	}
+}
+
+func TestContainerDetectionOverridesAndPortSelection(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "systemd-unit")
+	t.Setenv("RC_SVCNAME", "quotes")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	t.Setenv("container", "podman")
+	if IsRunningInContainer() {
+		t.Fatal("service-manager environment was misclassified as a container")
+	}
+	t.Setenv("INVOCATION_ID", "")
+	t.Setenv("RC_SVCNAME", "")
+	if !IsRunningInContainer() {
+		t.Fatal("container environment was not recognized")
+	}
+	if got := DefaultPort(); got != "80" {
+		t.Fatalf("container default port = %q, want 80", got)
 	}
 }

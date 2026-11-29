@@ -1,12 +1,13 @@
-# nginx proxy address - http://172.17.0.1:8080
+# nginx proxy address - http://172.17.0.1:${HOST_PORT:-64580}
+# Quotes - public, read-only quote API
 
 name: quotes
 
 x-logging: &default-logging
-  driver: json-file
   options:
     max-size: "5m"
     max-file: "1"
+  driver: json-file
 
 services:
   quotes:
@@ -19,17 +20,39 @@ services:
     environment:
       PORT: 80
       TZ: ${TZ:-America/New_York}
+      DATABASE_DIR: /data/db/sqlite
+      CACHE_URL: valkey://quotes-cache:6379
     volumes:
-      - ./volumes/config:/config
-      - ./volumes/data:/data
+      - ./volumes/config:/config:z
+      - ./volumes/data:/data:z
     ports:
-      - "172.17.0.1:8080:80"
+      - "172.17.0.1:${HOST_PORT:-64580}:80"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/server/healthz"]
+      test: ["CMD", "/usr/local/bin/quotes", "--status"]
       interval: 10s
       timeout: 5s
       retries: 3
       start_period: 90s
+    depends_on:
+      quotes-cache:
+        condition: service_healthy
+    networks:
+      - quotes
+
+  quotes-cache:
+    image: valkey/valkey:alpine
+    pull_policy: always
+    container_name: quotes-cache
+    restart: always
+    logging: *default-logging
+    volumes:
+      - ./volumes/data/db/valkey:/data:z
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     networks:
       - quotes
 

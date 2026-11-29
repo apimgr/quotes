@@ -2,7 +2,7 @@
 
 `quotes-cli` reads from the Quotes API. Public quote retrieval does not require a token. The client has no compiled public-server default; configure a server with `--server`, `QUOTES_SERVER_PRIMARY`, or `server.primary` in its configuration. Starting `quotes-cli` without a command selects an interface from the environment and `display.mode` configuration. Static default builds provide the TUI and CLI; optional GUI builds provide the native GUI on local Linux, macOS, and Windows desktops.
 
-Replace `YOUR_SERVER` below with the host name of your Quotes instance. Quotes has no compiled server URL:
+Replace `YOUR_SERVER` below with the DNS name or address of your Quotes instance. Quotes has no compiled server URL:
 
 ```sh
 quotes-cli --server https://YOUR_SERVER random --category programming

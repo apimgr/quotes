@@ -1,10 +1,23 @@
 name: CI
 
+env:
+  PROJECT_NAME: quotes
+  PROJECT_ORG: apimgr
+  INTERNAL_NAME: quotes
+
 on:
   push:
-    branches: [main, master]
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
   pull_request:
-    branches: [main, master]
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
@@ -18,45 +31,61 @@ concurrency:
 
 jobs:
   secret-scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+      - name: Determine scan range
+        id: range
+        run: |
+          BASE=""; HEAD=""
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            BASE="${{ github.event.before }}"; HEAD="${{ github.sha }}"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"; HEAD="${{ github.event.pull_request.head.sha }}"
+          fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD" >> "$GITHUB_OUTPUT"
       - name: TruffleHog secret scan
-        uses: trufflesecurity/trufflehog@37b77001d0174ebec2fcca2bd83ff83a6d45a3ab  # v3.95.3
+        uses: trufflesecurity/trufflehog@b2b0a92070f206ab7b5a1105d82a7f2f48d92341  # v3.99.0
         with:
-          base: ${{ github.event_name == 'schedule' && '' || github.event.before }}
-          head: ${{ github.event_name == 'schedule' && '' || github.event.after }}
-          extra_args: --only-verified
+          base: ${{ steps.range.outputs.base }}
+          head: ${{ steps.range.outputs.head }}
+          extra_args: --results=${{ steps.range.outputs.base == '' && 'verified' || 'verified,unknown' }} --exclude-paths=.github/trufflehog-exclude.txt
 
   lint:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: go vet ./...
       - run: GOTOOLCHAIN=go1.26.4 staticcheck ./...
 
   test:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
     env:
       CGO_ENABLED: "0"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Run tests with coverage
         run: |
-          mkdir -p "/tmp/${{ github.repository_owner }}"
-          COVDIR=$(mktemp -d "/tmp/${{ github.repository_owner }}/$(basename "${{ github.repository }}")-XXXXXX")
+          mkdir -p "/tmp/${PROJECT_ORG}"
+          COVDIR=$(mktemp -d "/tmp/${PROJECT_ORG}/${INTERNAL_NAME}-XXXXXX")
           echo "COVDIR=$COVDIR" >> "$GITHUB_ENV"
-          go test -cover -coverprofile="$COVDIR/coverage.out" ./...
+          COVDATA="$COVDIR/data"
+          mkdir -p "$COVDATA"
+          chmod 0711 "$COVDIR"
+          TMPDIR="$COVDIR" go test -cover ./... -args -test.gocoverdir="$COVDATA"
+          go test -tags gui ./src/client
+          go tool covdata textfmt -i="$COVDATA" -o="$COVDIR/coverage.out"
       - name: Enforce coverage threshold
         run: |
           THRESHOLD=60
@@ -69,59 +98,81 @@ jobs:
   build:
     if: github.event_name != 'schedule'
     needs: [lint, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
     env:
       CGO_ENABLED: "0"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: go build -buildvcs=false ./...
 
   vuln-scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: govulncheck ./...
 
-  workflow-policy:
-    runs-on: ubuntu-latest
+  security:
+    needs: [secret-scan, workflow-policy, vuln-scan, image-scan]
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - run: echo "All security checks passed"
+
+  workflow-policy:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Verify action pinning and trigger policy
         run: |
-          set -eo pipefail
+          set -e
           FAIL=0
-          for f in .github/workflows/*.yml; do
-            if grep -qE '^\s*pull_request_target\s*:' "$f"; then
-              echo "::error file=$f::pull_request_target trigger is not allowed"
-              FAIL=1
-            fi
-            while IFS= read -r line; do
-              ref=$(echo "$line" | sed -E 's/.*uses:[[:space:]]*[^@]+@([^[:space:]]+).*/\1/')
-              if ! echo "$ref" | grep -qE '^[0-9a-f]{40}$'; then
-                echo "::error file=$f::unpinned action reference: $line"
+          if grep -R -nE '^[[:space:]]*pull_request_target[[:space:]]*:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null; then
+            echo "::error::pull_request_target trigger is not allowed"
+            FAIL=1
+          fi
+          while IFS= read -r line; do
+            ref=$(printf '%s' "$line" | sed -E 's/.*uses:[[:space:]]*([^[:space:]#]+).*/\1/')
+            case "$ref" in
+              ./*) continue ;;
+              */*@*)
+                sha=${ref#*@}
+                if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
+                  echo "::error::UNPINNED: $line"
+                  FAIL=1
+                fi
+                ;;
+              *)
+                echo "::error::UNPINNED: $line"
                 FAIL=1
-              fi
-            done < <(grep -E '^\s*-?\s*uses:' "$f")
-          done
-          exit "$FAIL"
+                ;;
+            esac
+          done < <(grep -rhnE '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null)
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::All third-party actions must be pinned to a 40-char commit SHA"
+            exit 1
+          fi
+          bad_images=$(grep -RnE 'aquasec/trivy:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+          if [ -n "$bad_images" ]; then
+            echo "::error::Third-party container images must be pinned by sha256 digest"
+            echo "$bad_images"
+            exit 1
+          fi
+          echo "OK: all third-party actions pinned to full SHA"
 
   image-scan:
-    if: github.event_name != 'schedule'
-    needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Build image
         run: docker build -f docker/Dockerfile -t quotes:ci-scan .
-      - name: Scan image
-        run: |
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:0.70.0 image \
-            --exit-code 1 --severity CRITICAL,HIGH quotes:ci-scan
+      - name: Scan image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: quotes:ci-scan
+          exit-code: '1'
+          severity: CRITICAL,HIGH

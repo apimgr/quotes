@@ -1,10 +1,14 @@
 package config
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoadSaveAndDefaults(t *testing.T) {
@@ -13,8 +17,8 @@ func TestLoadSaveAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.Address != "0.0.0.0" || cfg.WebUI.Theme != "dark" {
-		t.Fatalf("unexpected defaults: %#v", cfg)
+	if cfg.Server.Address != "::" || cfg.WebUI.Theme != "dark" || !cfg.Server.PIDFile || cfg.Server.Tokens.MaxLinked != 25 || cfg.Server.Notifications.WebUI.Position != "top-right" || cfg.Server.Notifications.WebUI.Duration != 3 || cfg.Server.Notifications.WebUI.WarningDuration != 5 {
+		t.Fatalf("unexpected defaults: address=%q theme=%q pidfile=%t max_linked=%d toast=%#v", cfg.Server.Address, cfg.WebUI.Theme, cfg.Server.PIDFile, cfg.Server.Tokens.MaxLinked, cfg.Server.Notifications.WebUI)
 	}
 	if err := Save(); err != nil {
 		t.Fatal(err)
@@ -37,14 +41,170 @@ func TestLoadSaveAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.WebUI.Theme != "light" || GetCORS() != "https://example.test" {
-		t.Fatalf("loaded values: %#v", cfg)
+		t.Fatalf("loaded values: theme=%q cors=%q", cfg.WebUI.Theme, GetCORS())
 	}
 	if err := Save(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestLoadMigratesYAMLAndRejectsMalformedConfig(t *testing.T) {
+func TestLoadRejectsRateLimitWindowsOutsideSupportedRange(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		window int
+	}{
+		{name: "zero", window: 0},
+		{name: "negative", window: -1},
+		{name: "over one day", window: 86401},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server.yml")
+			contents := "server:\n  rate_limit:\n    read:\n      window: " + strconv.Itoa(test.window) + "\n"
+			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "server.rate_limit.read.window") {
+				t.Fatalf("Load() error = %v, want rate-limit window validation error", err)
+			}
+		})
+	}
+}
+
+func TestLoadSecretsIncludesDatabaseAndCacheCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.yml")
+	encryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	content := "server:\n  token: operator-token\n  security:\n    encryption_key: " + encryptionKey + "\n  database:\n    token: database-token\n    url: libsql://db.example.test?authToken=database-token\n  cache:\n    password: cache-password\n    url: rediss://cache-user:cache-password@cache.example.test/0\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	if err := loadSecrets(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Database.Token != "database-token" || cfg.Server.Database.URL != "libsql://db.example.test?authToken=database-token" {
+		t.Fatal("database credentials were not loaded from secrets.yml")
+	}
+	if cfg.Server.Cache.Password != "cache-password" || cfg.Server.Cache.URL != "rediss://cache-user:cache-password@cache.example.test/0" {
+		t.Fatal("cache credentials were not loaded from secrets.yml")
+	}
+}
+
+func TestLoadSecretsIncludesOptionalSecretAreas(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.yml")
+	encryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	content := "server:\n  token: operator-token\n  security:\n    encryption_key: " + encryptionKey + "\n    encryption_key_version: 1\n  pages:\n    contact:\n      captcha_secret_key: captcha-secret\n  ssl:\n    letsencrypt:\n      dns_credentials: provider-secret\n  contact:\n    abuse:\n      webhooks:\n        slack: https://hooks.example.test/private\n        slack_secret: webhook-secret\ndata:\n  cve:\n    api_key: cve-secret\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	if err := loadSecrets(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Security.EncryptionKeyVersion != 1 || cfg.Server.Pages.Contact.CaptchaSecretKey != "captcha-secret" || cfg.Server.SSL.LetsEncrypt.DNSCredentials != "provider-secret" || cfg.Data.CVE.APIKey != "cve-secret" {
+		t.Fatalf("optional secrets were not loaded: security=%#v pages=%#v ssl=%#v data=%#v", cfg.Server.Security, cfg.Server.Pages, cfg.Server.SSL, cfg.Data)
+	}
+	if got := cfg.Server.Contact.Abuse.Webhooks["slack_secret"]; got != "webhook-secret" {
+		t.Fatalf("webhook secret = %q", got)
+	}
+}
+
+func TestLoadSecretsRepairsMissingGeneratedValuesAndPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.yml")
+	encryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	content := "server:\n  security:\n    encryption_key: " + encryptionKey + "\n  contact:\n    abuse:\n      webhooks:\n        slack: https://hooks.example.test/private\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	if err := loadSecrets(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cfg.Server.Token, "adm_") || len(cfg.Server.Token) != len("adm_")+32 {
+		t.Fatalf("generated operator token has invalid format: %q", cfg.Server.Token)
+	}
+	if cfg.Server.Security.EncryptionKeyVersion != 1 {
+		t.Fatalf("encryption key version = %d, want 1", cfg.Server.Security.EncryptionKeyVersion)
+	}
+	if secret := cfg.Server.Contact.Abuse.Webhooks["slack_secret"]; secret == "" {
+		t.Fatal("webhook URL did not receive a generated signing secret")
+	}
+	if got := fileMode(t, path); got != 0600 {
+		t.Fatalf("secrets file mode = %04o, want 0600", got)
+	}
+	saved, err := readYAMLMapIfExists(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token := getYAMLPathValue(saved, []string{"server", "token"}); token != cfg.Server.Token {
+		t.Fatal("generated operator token was not saved")
+	}
+	if secret := getYAMLPathValue(saved, []string{"server", "contact", "abuse", "webhooks", "slack_secret"}); secret != cfg.Server.Contact.Abuse.Webhooks["slack_secret"] {
+		t.Fatal("generated webhook secret was not saved")
+	}
+}
+
+func TestLoadMigratesServerSecretsBeforeGeneratingDefaults(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	content := "server:\n  token: preserved-operator-token\n  security:\n    encryption_key: " + key + "\n    encryption_key_version: 1\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Token != "preserved-operator-token" || cfg.Server.Security.EncryptionKey != key {
+		t.Fatalf("legacy secrets changed during migration: token=%q security=%#v", cfg.Server.Token, cfg.Server.Security)
+	}
+	secrets, err := readYAMLMapIfExists(filepath.Join(directory, "secrets.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := getYAMLPathValue(secrets, []string{"server", "token"}); got != "preserved-operator-token" {
+		t.Fatalf("migrated operator token = %v", got)
+	}
+	if got := getYAMLPathValue(secrets, []string{"server", "security", "encryption_key"}); got != key {
+		t.Fatalf("migrated encryption key = %v", got)
+	}
+	serverConfig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(serverConfig), "preserved-operator-token") || strings.Contains(string(serverConfig), key) {
+		t.Fatal("migrated secret remained in server.yml")
+	}
+}
+
+func TestSaveKeepsSecretsOutOfServerConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	cfg := DefaultConfig()
+	cfg.Server.Token = "operator-secret"
+	cfg.Server.Database.Token = "database-secret"
+	cfg.Server.Cache.Password = "cache-secret"
+	cfg.Server.Cache.URL = "rediss://user:cache-url-secret@cache.example.test/0"
+	cfg.Server.SSL.LetsEncrypt.DNSCredentials = "dns-secret"
+	cfg.Server.Pages.Contact.CaptchaSecretKey = "captcha-secret"
+	cfg.Server.Notifications.Email.SMTP.Password = "smtp-secret"
+	cfg.Server.Contact.Abuse.Webhooks = map[string]string{"slack": "https://hooks.example.test/private", "slack_secret": "webhook-secret"}
+	cfg.Server.Metrics.Auth.Tokens = map[string]string{"prometheus": "metrics-secret"}
+	cfg.Data.CVE.APIKey = "cve-secret"
+	if err := saveConfig(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	serialized, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"operator-secret", "database-secret", "cache-secret", "cache-url-secret", "dns-secret", "captcha-secret", "smtp-secret", "webhook-secret", "metrics-secret", "cve-secret"} {
+		if strings.Contains(string(serialized), secret) {
+			t.Errorf("server.yml contains secret %q", secret)
+		}
+	}
+}
+
+func TestLoadMigratesYAMLAndKeepsLastGoodConfigWhenMalformed(t *testing.T) {
 	dir := t.TempDir()
 	legacy := filepath.Join(dir, "server.yaml")
 	current := filepath.Join(dir, "server.yml")
@@ -64,8 +224,66 @@ func TestLoadMigratesYAMLAndRejectsMalformedConfig(t *testing.T) {
 	if err := os.WriteFile(current, []byte("web-ui: ["), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(current); err == nil {
-		t.Fatal("Load accepted malformed YAML")
+	cfg, err = Load(current)
+	if err != nil {
+		t.Fatalf("Load rejected malformed YAML instead of retaining the last good configuration: %v", err)
+	}
+	if cfg.WebUI.Theme != "light" {
+		t.Fatalf("malformed config replaced the last good value: theme=%q", cfg.WebUI.Theme)
+	}
+	freshMalformed := filepath.Join(t.TempDir(), "server.yml")
+	if err := os.WriteFile(freshMalformed, []byte("server:\n  address: 127.0.0.1\n  port: [broken\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(freshMalformed)
+	if err != nil {
+		t.Fatalf("Load rejected malformed first-run configuration: %v", err)
+	}
+	if cfg.Server.Address != "::" {
+		t.Fatalf("malformed first-run configuration partially applied: address=%q", cfg.Server.Address)
+	}
+}
+
+func TestLoadIgnoresUnknownKeysWithoutDroppingKnownValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	content := "server:\n  address: 127.0.0.1\n  unknown_setting: ignored\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Address != "127.0.0.1" {
+		t.Fatalf("known setting was dropped with unknown key: address=%q", cfg.Server.Address)
+	}
+}
+
+func TestLoadFallsBackPerInvalidConfigurationKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	content := "server:\n  address: 127.0.0.1\n  port: [invalid]\n  pidfile: yup\n  daemonize: sometimes\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Address != "127.0.0.1" || cfg.Server.Port != "" || !cfg.Server.PIDFile || cfg.Server.Daemonize {
+		t.Fatalf("invalid key did not retain defaults independently: address=%q port=%q pidfile=%t daemonize=%t", cfg.Server.Address, cfg.Server.Port, cfg.Server.PIDFile, cfg.Server.Daemonize)
+	}
+}
+
+func TestLoadCorrectsServerConfigPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	if err := os.WriteFile(path, []byte("server:\n  address: 127.0.0.1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileMode(t, path); got != 0600 {
+		t.Fatalf("server.yml mode = %04o, want 0600", got)
 	}
 }
 
@@ -79,4 +297,361 @@ func TestFormatStringSlice(t *testing.T) {
 	if !strings.Contains(generateConfigYAML(DefaultConfig()), "web-security:") {
 		t.Fatal("generated config omits web security")
 	}
+}
+
+func TestLLMSConfigLoadsFromWebAreaAndSerializes(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "server.yml")
+	if err := os.WriteFile(configPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dropIns := filepath.Join(dir, "yaml.d")
+	if err := os.Mkdir(dropIns, 0700); err != nil {
+		t.Fatal(err)
+	}
+	content := "web:\n  llms:\n    include_endpoints: false\n    include_schemas: true\n    custom_sections:\n      - title: Project notes\n        content: '[API](https://example.test/docs)'\n  security:\n    report_url: https://security.example.test/report\n    publish_pgp_key: true\n    expires: 2030-01-02T03:04:05Z\n    policy: '# Disclosure policy'\n"
+	if err := os.WriteFile(filepath.Join(dropIns, "web.yml"), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Web.LLMS.IncludeEndpoints || !cfg.Web.LLMS.IncludeSchemas || len(cfg.Web.LLMS.CustomSections) != 1 || cfg.Web.LLMS.CustomSections[0].Title != "Project notes" || cfg.Web.Security.ReportURL != "https://security.example.test/report" || !cfg.Web.Security.PublishPGPKey || cfg.Web.Security.Expires != "2030-01-02T03:04:05Z" || cfg.Web.Security.Policy != "# Disclosure policy" {
+		t.Fatalf("llms settings not loaded: %#v", cfg.Web.LLMS)
+	}
+	generated := generateConfigYAML(cfg)
+	if !strings.Contains(generated, "include_endpoints: false") || !strings.Contains(generated, "include_schemas: true") || !strings.Contains(generated, "report_url: https://security.example.test/report") || !strings.Contains(generated, `expires: "2030-01-02T03:04:05Z"`) || !strings.Contains(generated, "policy: '# Disclosure policy'") {
+		t.Fatalf("generated configuration omitted llms settings: %s", generated)
+	}
+	if err := SetPublishPGPKey(configPath, false); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Web.Security.PublishPGPKey || !cfg.Web.LLMS.IncludeSchemas || len(cfg.Web.LLMS.CustomSections) != 1 || cfg.Web.Security.ReportURL != "https://security.example.test/report" || cfg.Web.Security.Policy != "# Disclosure policy" {
+		t.Fatalf("PGP setting update did not preserve other web settings: %#v", cfg.Web)
+	}
+}
+
+func TestServerLanguageConfigurationTracksExplicitDropInValue(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		content    string
+		configured bool
+		language   string
+	}{
+		{name: "default is not an explicit setting", language: "en"},
+		{name: "drop-in setting is explicit", content: "server:\n  i18n:\n    default_language: fr\n", configured: true, language: "fr"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			directory := t.TempDir()
+			serverPath := filepath.Join(directory, "server.yml")
+			if err := os.WriteFile(serverPath, []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if test.content != "" {
+				dropInDirectory := filepath.Join(directory, "yaml.d")
+				if err := os.Mkdir(dropInDirectory, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dropInDirectory, "web.yml"), []byte(test.content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := Load(serverPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Server.I18N.DefaultLanguageConfigured != test.configured || cfg.Server.I18N.DefaultLanguage != test.language {
+				t.Fatalf("language config = (%q, configured=%t), want (%q, configured=%t)", cfg.Server.I18N.DefaultLanguage, cfg.Server.I18N.DefaultLanguageConfigured, test.language, test.configured)
+			}
+		})
+	}
+}
+
+func TestBrandingPageContentSurvivesYAMLRoundTrip(t *testing.T) {
+	configuration := DefaultConfig()
+	configuration.Server.Branding.Content.About = &PageContentConfig{
+		Format: "md",
+		Body: LocalizedTextConfig{Languages: map[string]string{
+			"default": "About text",
+			"fr":      "À propos",
+		}},
+	}
+	configuration.Server.Branding.Content.Header = &PageContentConfig{
+		Format: "html",
+		Body:   LocalizedTextConfig{Text: "<p>Header</p>"},
+	}
+	configuration.Server.Branding.Content.Footer = &PageContentConfig{
+		Format: "html",
+		Body:   LocalizedTextConfig{Text: "<p>Footer</p>"},
+	}
+	configuration.Server.Pages.Help = HelpPagesConfig{Content: "Help text", MCP: "MCP project help"}
+
+	data, err := yaml.Marshal(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Config
+	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Server.Branding.Content.About == nil || decoded.Server.Branding.Content.About.Format != "md" || decoded.Server.Branding.Content.About.Body.Languages["fr"] != "À propos" {
+		t.Fatalf("branding content did not survive YAML round trip: %#v", decoded.Server.Branding.Content.About)
+	}
+	if decoded.Server.Branding.Content.Header == nil || decoded.Server.Branding.Content.Footer == nil || decoded.Server.Branding.Content.Header.Body.Text != "<p>Header</p>" || decoded.Server.Branding.Content.Footer.Body.Text != "<p>Footer</p>" {
+		t.Fatalf("header/footer content did not survive YAML round trip: %#v", decoded.Server.Branding.Content)
+	}
+	if decoded.Server.Pages.Help.Content != "Help text" || decoded.Server.Pages.Help.MCP != "MCP project help" {
+		t.Fatalf("help pages did not survive YAML round trip: %#v", decoded.Server.Pages.Help)
+	}
+}
+
+func TestLocalizedPageBodyRejectsNonStringEntries(t *testing.T) {
+	for _, input := range []string{"server:\n  branding:\n    content:\n      about:\n        body: [invalid]\n", "server:\n  branding:\n    content:\n      about:\n        body:\n          default: 42\n"} {
+		var configuration Config
+		decoder := yaml.NewDecoder(strings.NewReader(input))
+		decoder.KnownFields(true)
+		if err := decoder.Decode(&configuration); err == nil {
+			t.Errorf("accepted invalid localized body: %s", input)
+		}
+	}
+}
+
+func TestSetModeAndUpdateBranchPersistCanonicalFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	if err := SetMode(path, "development"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetUpdateBranch(path, "rolling"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Mode != "development" || cfg.Server.Update.Branch != "devel" {
+		t.Fatalf("persisted settings = mode %q, branch %q", cfg.Server.Mode, cfg.Server.Update.Branch)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mode: development") {
+		t.Fatalf("node setting missing: %s", data)
+	}
+	maintenance, err := os.ReadFile(filepath.Join(filepath.Dir(path), "yaml.d", "maintenance.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(maintenance), "branch: devel") {
+		t.Fatalf("maintenance setting missing: %s", maintenance)
+	}
+}
+
+func TestSetModeAndUpdateBranchRejectInvalidValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	if err := SetMode(path, "unsafe"); err == nil {
+		t.Fatal("SetMode accepted an invalid mode")
+	}
+	if err := SetUpdateBranch(path, "unknown"); err == nil {
+		t.Fatal("SetUpdateBranch accepted an invalid branch")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("invalid setting created config: %v", err)
+	}
+}
+
+func TestDefaultConfigIncludesServerPolicySettings(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.Server.PIDFile || cfg.Server.Address != "::" || cfg.Server.Update.Branch != "stable" || cfg.Server.Update.AutoInstall || cfg.Server.Update.DeferDays != 0 || cfg.Server.Update.CLIMinVersion != "" {
+		t.Fatalf("unexpected server defaults: %#v", cfg.Server)
+	}
+	if cfg.Server.Tokens.MaxLinked != 25 || cfg.Server.Tokens.CookieMaxAge != "1y" || cfg.Server.Tokens.IdlePurgeDays != 0 {
+		t.Fatalf("unexpected token policy defaults: %#v", cfg.Server.Tokens)
+	}
+	if cfg.Server.TrustedProxies.ClientIPHeader != "auto" || len(cfg.Server.TrustedProxies.Additional) != 0 {
+		t.Fatalf("unexpected trusted proxy defaults: %#v", cfg.Server.TrustedProxies)
+	}
+	if cfg.Server.RateLimit.Read != (RateLimitBucketConfig{Requests: 120, Window: 60}) ||
+		cfg.Server.RateLimit.Write != (RateLimitBucketConfig{Requests: 10, Window: 60}) ||
+		cfg.Server.RateLimit.Health != (RateLimitBucketConfig{Requests: 120, Window: 60}) ||
+		cfg.Server.RateLimit.Strict != (RateLimitBucketConfig{Requests: 10, Window: 900}) ||
+		cfg.Server.RateLimit.AuthFailures != (RateLimitBucketConfig{Requests: 5, Window: 900}) ||
+		cfg.Server.RateLimit.GlobalBurst != 240 {
+		t.Fatalf("unexpected rate-limit defaults: %#v", cfg.Server.RateLimit)
+	}
+	if cfg.CLI.BinaryDownload.Dir != "{data_dir}/cli" || cfg.CLI.BinaryDownload.RequireAuth {
+		t.Fatalf("unexpected CLI download defaults: %#v", cfg.CLI.BinaryDownload)
+	}
+	serialized := generateConfigYAML(cfg)
+	for _, expected := range []string{"pidfile: true", "auto_install: false", "defer_days: 0", "max_linked: 25", "cookie_max_age: \"1y\"", "client_ip_header: \"auto\"", "dir: \"{data_dir}/cli\"", "require_auth: false", "read:\n      requests: 120\n      window: 60", "auth_failures:\n      requests: 5\n      window: 900", "global_burst: 240"} {
+		if !strings.Contains(serialized, expected) {
+			t.Errorf("generated config omits %q", expected)
+		}
+	}
+}
+
+func TestDefaultConfigIncludesCSPSettings(t *testing.T) {
+	csp := DefaultConfig().Web.CSP
+	if !csp.Enabled || !csp.ReportsEnabled || csp.ReportsSampleRate != 1 || csp.Mode != "" {
+		t.Fatalf("unexpected CSP defaults: %#v", csp)
+	}
+	var loaded Config
+	if err := yaml.Unmarshal([]byte("web:\n  csp:\n    mode: report-only\n    script_src_extra: https://scripts.example.test\n    script_src_override: \"'self'\"\n    reports_sample_rate: 0.5\n"), &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Web.CSP.Mode != "report-only" || loaded.Web.CSP.ScriptSrcExtra != "https://scripts.example.test" || loaded.Web.CSP.ScriptSrcOverride != "'self'" || loaded.Web.CSP.ReportsSampleRate != 0.5 {
+		t.Fatalf("CSP settings did not deserialize: %#v", loaded.Web.CSP)
+	}
+}
+
+func TestSeedFirstRunWritesNodeAndOptionalBrandingConfigOnce(t *testing.T) {
+	directory := t.TempDir()
+	serverPath := filepath.Join(directory, "server.yml")
+	t.Setenv("PORT", "8123")
+	t.Setenv("LISTEN", "127.0.0.1")
+	t.Setenv("APPLICATION_NAME", "Example Quotes")
+	t.Setenv("APPLICATION_TAGLINE", "A first-run tagline")
+	t.Setenv("DATABASE_DRIVER", "libsql")
+	t.Setenv("DATABASE_URL", "libsql://db.example.test?authToken=token")
+	t.Setenv("CACHE_URL", "valkey://cache.example.test:6379/0")
+	if err := SeedFirstRun(serverPath); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(serverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seeded Config
+	if err := yaml.Unmarshal(data, &seeded); err != nil {
+		t.Fatal(err)
+	}
+	if seeded.Server.Port != "" || seeded.Server.Address != "::" || seeded.Server.Database.Driver != "libsql" || seeded.Server.Database.URL != "" || seeded.Server.Cache.Type != "valkey" || seeded.Server.Cache.URL != "valkey://cache.example.test:6379/0" {
+		t.Fatalf("first-run server settings were not seeded: %#v", seeded.Server)
+	}
+	secrets, err := readYAMLMapIfExists(filepath.Join(directory, "secrets.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if databaseURL, ok := getYAMLPathValue(secrets, []string{"server", "database", "url"}).(string); !ok || databaseURL != "libsql://db.example.test?authToken=token" {
+		t.Fatal("credential-bearing database URL was not stored in secrets.yml")
+	}
+	if _, exists := getYAMLPathValue(secrets, []string{"server", "cache", "url"}).(string); exists {
+		t.Fatal("credential-free cache URL was incorrectly stored in secrets.yml")
+	}
+	brandingPath := filepath.Join(directory, "yaml.d", "branding.yml")
+	brandingData, err := os.ReadFile(brandingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var branding struct {
+		Server struct {
+			Branding BrandingConfig `yaml:"branding"`
+		} `yaml:"server"`
+	}
+	if err := yaml.Unmarshal(brandingData, &branding); err != nil {
+		t.Fatal(err)
+	}
+	if branding.Server.Branding.Title != "Example Quotes" || branding.Server.Branding.Tagline != "A first-run tagline" || branding.Server.Branding.Description != "A first-run tagline" {
+		t.Fatalf("first-run branding was not seeded: %#v", branding.Server.Branding)
+	}
+	if got := fileMode(t, brandingPath); got != 0600 {
+		t.Fatalf("branding file mode = %04o, want 0600", got)
+	}
+
+	t.Setenv("PORT", "9999")
+	t.Setenv("APPLICATION_NAME", "Later value")
+	if err := SeedFirstRun(serverPath); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(serverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `port: "8123"`) || strings.Contains(string(data), `address: "127.0.0.1"`) {
+		t.Fatalf("runtime listener environment variables were persisted: %s", data)
+	}
+}
+
+func TestLoadAppliesOrderedPrivateDropIns(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	dropIns := filepath.Join(directory, "yaml.d")
+	if err := os.Mkdir(dropIns, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"05-privacy.yml":    "server:\n  privacy:\n    data:\n      sold: true\n    consent:\n      show_until_acknowledged: true\n      message: configured privacy notice\n",
+		"20-server.yml":     "server:\n  port: \"8080\"\n  i2p:\n    enabled: true\n",
+		"10-server.yaml":    "server:\n  port: \"7070\"\n",
+		"30-server.yml.bak": "server:\n  port: \"9090\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dropIns, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Port != "8080" || !cfg.Server.I2P.Enabled || !cfg.Server.Privacy.Data.Sold || cfg.Server.Privacy.Consent.Message != "configured privacy notice" {
+		t.Fatalf("drop-in configuration = port %q, i2p enabled %t, privacy %#v", cfg.Server.Port, cfg.Server.I2P.Enabled, cfg.Server.Privacy)
+	}
+	if got := fileMode(t, dropIns); got != 0700 {
+		t.Fatalf("yaml.d mode = %04o, want 0700", got)
+	}
+	if got := fileMode(t, filepath.Join(dropIns, "20-server.yml")); got != 0600 {
+		t.Fatalf("drop-in mode = %04o, want 0600", got)
+	}
+}
+
+func TestSaveMetricsTokensUpdatesOnlyTheSecretsDocument(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "secrets.yml")
+	original := []byte("server:\n  token: operator-token\nmetrics:\n  auth:\n    enabled: true\nother:\n  value: preserved\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tokens := map[string]string{"prometheus": "metrics-token"}
+	if err := SaveMetricsTokens(path, tokens); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(data)
+	for _, expected := range []string{"operator-token", "metrics-token", "preserved", "enabled: true"} {
+		if !strings.Contains(content, expected) {
+			t.Errorf("saved secrets document omitted %q: %s", expected, content)
+		}
+	}
+	if got := fileMode(t, path); got != 0600 {
+		t.Fatalf("secrets file mode = %04o, want 0600", got)
+	}
+	if err := SaveMetricsTokens(filepath.Join(directory, "missing.yml"), tokens); err == nil {
+		t.Fatal("missing secrets file was accepted")
+	}
+	malformed := filepath.Join(directory, "malformed.yml")
+	if err := os.WriteFile(malformed, []byte("server: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveMetricsTokens(malformed, tokens); err == nil {
+		t.Fatal("malformed secrets YAML was accepted")
+	}
+}
+
+func fileMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
 }

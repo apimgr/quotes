@@ -1,91 +1,113 @@
-#!/bin/sh
-# install-bsd.sh - BSD installer with rc.d service
-# Supports: FreeBSD, OpenBSD, NetBSD
-
+#!/usr/bin/env sh
+# shellcheck shell=sh
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+##@Version           :  202611242202-git
+# @@Author           :  apimgr
+# @@Contact          :  https://github.com/apimgr
+# @@License          :  WTFPL
+# @@ReadME            :  README.md
+# @@Copyright        :  Copyright (c) 2026 apimgr
+# @@Created          :  Tuesday, November 24, 2026 22:02 EST
+# @@File             :  install-bsd.sh
+# @@Description      :  Download and install the verified Quotes FreeBSD release.
+# @@Changelog        :  Use release checksums and the binary service installer.
+# @@TODO             :  None
+# @@Other            :  Installs to /usr/local/bin as root or ~/.local/bin as a user.
+# @@Resource         :  https://github.com/apimgr/quotes/releases/latest
+# @@Terminal App     :  no
+# @@sudo/root        :  yes
+# @@Template         :  shell/sh
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+# shellcheck disable=SC1001,SC1003,SC2001,SC2003,SC2016,SC2031,SC2090,SC2115,SC2120,SC2155,SC2199,SC2229,SC2317,SC2329
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+APPNAME="${0##*/}"
+VERSION="202611242202-git"
+RUN_USER="${USER:-$(id -un)}"
+SET_UID="$(id -u)"
+SCRIPT_SRC_DIR="$(cd "$(dirname -- "$0")" && pwd)"
 set -e
 
-PROJECTNAME="quotes"
-GITHUB_REPO="apimgr/quotes"
-VERSION="latest"
+PROJECT_NAME="quotes"
+PROJECT_ORG="apimgr"
+RELEASE_URL="https://github.com/${PROJECT_ORG}/${PROJECT_NAME}/releases/latest/download"
+ARCH=""
+BIN_DIR=""
+INSTALL_TMP=""
 
-echo "=== ${PROJECTNAME} Installer for BSD ==="
+__die() {
+  printf 'ERROR: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
 
-# Detect architecture
-ARCH=$(uname -m)
-case $ARCH in
-    x86_64|amd64)  ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *)
-        echo "Unsupported architecture: $ARCH"
-        exit 1
-        ;;
+__download() {
+  asset="$1"
+  destination="$2"
+  if command -v fetch >/dev/null 2>&1; then
+    fetch -q -o "$destination" "${RELEASE_URL}/${asset}" || __die "Failed to download ${asset}."
+  elif command -v curl >/dev/null 2>&1; then
+    curl -q -LSsf "${RELEASE_URL}/${asset}" -o "$destination" || __die "Failed to download ${asset}."
+  else
+    __die "The fetch or curl command is required."
+  fi
+}
+
+__verify_checksum() {
+  asset="$1"
+  expected=$(awk -v asset="./${asset}" '$2 == asset { print $1; found=1; exit } END { if (!found) exit 1 }' "${INSTALL_TMP}/sha256.txt") || __die "No checksum entry for ${asset}."
+  if command -v sha256 >/dev/null 2>&1; then
+    actual=$(sha256 -q "${INSTALL_TMP}/${asset}")
+  else
+    actual=$(shasum -a 256 "${INSTALL_TMP}/${asset}" | awk '{ print $1 }')
+  fi
+  [ "$expected" = "$actual" ] || __die "Checksum verification failed for ${asset}."
+}
+
+__help() {
+  printf '%s %s\nUsage: %s [-h|--help|-V|--version]\n' "$APPNAME" "$VERSION" "$APPNAME"
+  printf 'Downloads and installs the verified FreeBSD binary for %s.\n' "$RUN_USER"
+  printf 'Documentation: %s/../docs/installation.md\n' "$SCRIPT_SRC_DIR"
+}
+
+case "${1:-}" in
+  "") ;;
+  -h | --help)
+    __help
+    exit 0
+    ;;
+  -V | --version)
+    printf '%s %s\n' "$APPNAME" "$VERSION"
+    exit 0
+    ;;
+  *) __die "Unknown argument: $1. Run ${APPNAME} --help." ;;
 esac
 
-echo "Architecture: $ARCH"
+case "$(uname -m)" in
+  amd64 | x86_64) ARCH="amd64" ;;
+  arm64 | aarch64) ARCH="arm64" ;;
+  *) __die "Unsupported FreeBSD architecture: $(uname -m)" ;;
+esac
 
-# Directories
-BIN_DIR="/usr/local/bin"
-CONFIG_DIR="/usr/local/etc/${PROJECTNAME}"
-DATA_DIR="/var/db/${PROJECTNAME}"
-LOG_DIR="/var/log/${PROJECTNAME}"
-RC_DIR="/usr/local/etc/rc.d"
-
-# Create directories
-mkdir -p "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$DATA_DIR/db"
-
-# Download binary
-echo "Downloading ${PROJECTNAME}-bsd-${ARCH}..."
-DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/${VERSION}/download/${PROJECTNAME}-bsd-${ARCH}"
-
-# Try fetch first (BSD native), fallback to curl
-if command -v fetch >/dev/null 2>&1; then
-    fetch -o "${BIN_DIR}/${PROJECTNAME}" "$DOWNLOAD_URL"
+if [ "$SET_UID" -eq 0 ]; then
+  BIN_DIR="/usr/local/bin"
 else
-    curl -L -o "${BIN_DIR}/${PROJECTNAME}" "$DOWNLOAD_URL"
+  BIN_DIR="${HOME}/.local/bin"
 fi
 
-chmod +x "${BIN_DIR}/${PROJECTNAME}"
-echo "✓ Binary installed to ${BIN_DIR}/${PROJECTNAME}"
+TEMP_ROOT="${TMPDIR:-/tmp}/${PROJECT_ORG}"
+mkdir -p "$TEMP_ROOT"
+umask 077
+INSTALL_TMP=$(mktemp -d "${TEMP_ROOT}/${PROJECT_NAME}-install-XXXXXX")
+trap 'rm -rf "$INSTALL_TMP"' EXIT HUP INT TERM
 
-# Create rc.d script
-cat > "${RC_DIR}/${PROJECTNAME}" << 'RCEOF'
-#!/bin/sh
-#
-# PROVIDE: quotes
-# REQUIRE: DAEMON
-# KEYWORD: shutdown
+ASSET="${PROJECT_NAME}-freebsd-${ARCH}"
+__download "$ASSET" "${INSTALL_TMP}/${ASSET}"
+__download "sha256.txt" "${INSTALL_TMP}/sha256.txt"
+__verify_checksum "$ASSET"
 
-. /etc/rc.subr
+mkdir -p "$BIN_DIR"
+install -m 0755 "${INSTALL_TMP}/${ASSET}" "${BIN_DIR}/${PROJECT_NAME}"
+printf 'Installed verified binary: %s/%s\n' "$BIN_DIR" "$PROJECT_NAME"
 
-name="quotes"
-rcvar="quotes_enable"
-procname="/usr/local/bin/quotes"
-command="/usr/local/bin/quotes"
-pidfile="/var/run/${name}.pid"
-quotes_config="/usr/local/etc/quotes"
-quotes_data="/var/db/quotes"
-quotes_logs="/var/log/quotes"
+"${BIN_DIR}/${PROJECT_NAME}" --service --install
 
-command_args=""
-quotes_env="CONFIG_DIR=${quotes_config} DATA_DIR=${quotes_data} LOGS_DIR=${quotes_logs}"
-
-load_rc_config $name
-: ${quotes_enable:=NO}
-
-run_rc_command "$1"
-RCEOF
-
-chmod +x "${RC_DIR}/${PROJECTNAME}"
-echo "✓ RC script created"
-
-# Enable and start service
-sysrc quotes_enable="YES"
-service ${PROJECTNAME} start
-
-echo "✓ Installation complete!"
-echo ""
-echo "Admin credentials: ${CONFIG_DIR}/admin-credentials.txt"
-echo "Service management:"
-echo "  service ${PROJECTNAME} status"
-echo "  service ${PROJECTNAME} restart"
-echo "  service ${PROJECTNAME} stop"
+# ex: ts=2 sw=2 et filetype=sh

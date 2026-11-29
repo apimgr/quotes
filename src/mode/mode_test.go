@@ -22,7 +22,7 @@ func TestModeBehavior(t *testing.T) {
 	if err := Set("development"); err != nil {
 		t.Fatal(err)
 	}
-	if !IsDevelopment() || IsProduction() || !ShouldShowDebugEndpoints() || !ShouldEnableAutoReload() || !ShouldEnableProfiling() || ShouldCacheTemplates() || ShouldCacheStaticFiles() {
+	if !IsDevelopment() || IsProduction() || ShouldShowDebugEndpoints() || !ShouldEnableAutoReload() || ShouldEnableProfiling() || ShouldCacheTemplates() || ShouldCacheStaticFiles() {
 		t.Fatal("development mode flags are inconsistent")
 	}
 	if GetLogLevel() != "debug" || GetErrorDetail(errors.New("specific")) != "specific" {
@@ -70,5 +70,64 @@ func TestInitializeAndModeHelpers(t *testing.T) {
 	}
 	if got := GetCacheHeaders(); got["Cache-Control"] != "public, max-age=31536000, immutable" {
 		t.Fatalf("production cache headers = %#v", got)
+	}
+}
+
+func TestConfigureModeAndDebugPriority(t *testing.T) {
+	previousMode, previousDebug := Get(), IsDebugEnabled()
+	oldMode, hadMode := os.LookupEnv("MODE")
+	oldDebug, hadDebug := os.LookupEnv("DEBUG")
+	t.Cleanup(func() {
+		modeMutex.Lock()
+		currentMode, debugEnabled = previousMode, previousDebug
+		modeMutex.Unlock()
+		if hadMode {
+			_ = os.Setenv("MODE", oldMode)
+		} else {
+			_ = os.Unsetenv("MODE")
+		}
+		if hadDebug {
+			_ = os.Setenv("DEBUG", oldDebug)
+		} else {
+			_ = os.Unsetenv("DEBUG")
+		}
+	})
+	_ = os.Setenv("MODE", "debug")
+	_ = os.Unsetenv("DEBUG")
+	if err := Configure("", false, "development", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if Get() != Debug || !IsDebugEnabled() {
+		t.Fatalf("environment mode/debug = %q/%t", Get(), IsDebugEnabled())
+	}
+	_ = os.Setenv("DEBUG", "false")
+	if err := Configure("production", true, "development", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if Get() != Production || IsDebugEnabled() {
+		t.Fatalf("CLI mode/debug = %q/%t", Get(), IsDebugEnabled())
+	}
+	if err := os.Unsetenv("MODE"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Setenv("DEBUG", "invalid-value")
+	if err := Configure("", false, "production", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if IsDebugEnabled() {
+		t.Fatal("invalid DEBUG configuration did not use the default")
+	}
+	_ = os.Setenv("DEBUG", "oui")
+	if err := Configure("", false, "production", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !IsDebugEnabled() {
+		t.Fatal("Configure did not recognize an accepted truthy value")
+	}
+	if err := os.Unsetenv("MODE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Configure("", false, "invalid", false, false); err == nil {
+		t.Fatal("Configure accepted an invalid mode")
 	}
 }

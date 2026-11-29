@@ -1,6 +1,7 @@
 # Binaries
 binaries/
 releases/
+site/
 *.exe
 *.dll
 *.so
@@ -14,6 +15,8 @@ releases/
 
 # Dependency directories
 vendor/
+!src/server/static/vendor/
+!src/server/static/vendor/**
 
 # Go workspace file
 go.work
@@ -41,3 +44,16 @@ volumes/
 # Credentials
 admin-credentials.txt
 credentials.txt
+secrets.yml
+
+# Claude Code personal settings and runtime state
+.claude/settings.local.json
+.claude/CLAUDE.local.md
+.claude/*.lock
+.claude/backups/
+.claude/cache/
+.claude/history.jsonl
+.cursor/settings.json
+.windsurf/settings.json
+.aider/
+.ai/

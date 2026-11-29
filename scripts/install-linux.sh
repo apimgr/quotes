@@ -1,134 +1,104 @@
-#!/bin/bash
-# install-linux.sh - Distro-agnostic installer for quotes
-# Supports: systemd, OpenRC, init.d, runit
-# Auto-detects: architecture, init system, package manager
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+##@Version           :  202611242202-git
+# @@Author           :  apimgr
+# @@Contact          :  https://github.com/apimgr
+# @@License          :  WTFPL
+# @@ReadME            :  README.md
+# @@Copyright        :  Copyright (c) 2026 apimgr
+# @@Created          :  Tuesday, November 24, 2026 22:02 EST
+# @@File             :  install-linux.sh
+# @@Description      :  Download and install the verified Quotes Linux release.
+# @@Changelog        :  Use release checksums and the binary service installer.
+# @@TODO             :  None
+# @@Other            :  Installs to /usr/local/bin as root or ~/.local/bin as a user.
+# @@Resource         :  https://github.com/apimgr/quotes/releases/latest
+# @@Terminal App     :  no
+# @@sudo/root        :  yes
+# @@Template         :  shell/bash
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+# shellcheck disable=SC1001,SC1003,SC2001,SC2003,SC2016,SC2031,SC2090,SC2115,SC2120,SC2155,SC2199,SC2229,SC2317,SC2329
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+APPNAME="${0##*/}"
+VERSION="202611242202-git"
+RUN_USER="${USER:-$(id -un)}"
+SET_UID="${UID:-$(id -u)}"
+SCRIPT_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set -eo pipefail
 
-set -e
+PROJECT_NAME="quotes"
+PROJECT_ORG="apimgr"
+RELEASE_URL="https://github.com/${PROJECT_ORG}/${PROJECT_NAME}/releases/latest/download"
+ARCH=""
+BIN_DIR=""
+INSTALL_TMP=""
 
-PROJECTNAME="quotes"
-GITHUB_REPO="apimgr/quotes"
-VERSION="latest"
-
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
-
-echo -e "${GREEN}=== ${PROJECTNAME} Installer ===${NC}"
-
-# Detect architecture
-ARCH=$(uname -m)
-case $ARCH in
-    x86_64)  ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    *)
-        echo -e "${RED}Unsupported architecture: $ARCH${NC}"
-        exit 1
-        ;;
-esac
-
-echo "Architecture: $ARCH"
-
-# Detect if running as root
-if [ "$EUID" -eq 0 ]; then
-    IS_ROOT=true
-    BIN_DIR="/usr/local/bin"
-    CONFIG_DIR="/etc/${PROJECTNAME}"
-    DATA_DIR="/var/lib/${PROJECTNAME}"
-    LOG_DIR="/var/log/${PROJECTNAME}"
-else
-    IS_ROOT=false
-    BIN_DIR="$HOME/.local/bin"
-    CONFIG_DIR="$HOME/.config/${PROJECTNAME}"
-    DATA_DIR="$HOME/.local/share/${PROJECTNAME}"
-    LOG_DIR="$HOME/.local/state/${PROJECTNAME}"
-fi
-
-echo "Install mode: $([ "$IS_ROOT" = true ] && echo "System (root)" || echo "User")"
-
-# Create directories
-mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR"
-mkdir -p "$DATA_DIR/db"
-
-# Download binary
-echo "Downloading ${PROJECTNAME}-linux-${ARCH}..."
-DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/${VERSION}/download/${PROJECTNAME}-linux-${ARCH}"
-
-if command -v curl &> /dev/null; then
-    curl -L -o "${BIN_DIR}/${PROJECTNAME}" "$DOWNLOAD_URL"
-elif command -v wget &> /dev/null; then
-    wget -O "${BIN_DIR}/${PROJECTNAME}" "$DOWNLOAD_URL"
-else
-    echo -e "${RED}Error: curl or wget required${NC}"
-    exit 1
-fi
-
-chmod +x "${BIN_DIR}/${PROJECTNAME}"
-echo -e "${GREEN}✓ Binary installed to ${BIN_DIR}/${PROJECTNAME}${NC}"
-
-# Detect init system
-detect_init() {
-    if [ -d /run/systemd/system ] || command -v systemctl &> /dev/null; then
-        echo "systemd"
-    elif [ -f /sbin/openrc-run ] || [ -d /etc/init.d ] && grep -q "openrc" /sbin/init 2>/dev/null; then
-        echo "openrc"
-    elif [ -d /etc/init.d ] && [ ! -d /run/systemd/system ]; then
-        echo "sysvinit"
-    elif command -v sv &> /dev/null; then
-        echo "runit"
-    else
-        echo "unknown"
-    fi
+__die() {
+  printf 'ERROR: %s\n' "$1" >&2
+  exit "${2:-1}"
 }
 
-INIT_SYSTEM=$(detect_init)
-echo "Init system: $INIT_SYSTEM"
+__download() {
+  local asset="$1"
+  local destination="$2"
+  curl -q -LSsf "${RELEASE_URL}/${asset}" -o "$destination" || __die "Failed to download ${asset}."
+}
 
-# Install service based on init system
-case $INIT_SYSTEM in
-    systemd)
-        if [ "$IS_ROOT" = true ]; then
-            cat > /etc/systemd/system/${PROJECTNAME}.service << EOF
-[Unit]
-Description=Quotes API Server
-After=network.target
+__verify_checksum() {
+  local asset="$1"
+  local expected actual
+  expected=$(awk -v asset="./${asset}" '$2 == asset { print $1; found=1; exit } END { if (!found) exit 1 }' "${INSTALL_TMP}/sha256.txt") || __die "No checksum entry for ${asset}."
+  actual=$(sha256sum "${INSTALL_TMP}/${asset}" | awk '{ print $1 }')
+  [[ "$expected" == "$actual" ]] || __die "Checksum verification failed for ${asset}."
+}
 
-[Service]
-Type=simple
-User=nobody
-Group=nogroup
-ExecStart=${BIN_DIR}/${PROJECTNAME}
-Restart=always
-RestartSec=5
-Environment="CONFIG_DIR=${CONFIG_DIR}"
-Environment="DATA_DIR=${DATA_DIR}"
-Environment="LOGS_DIR=${LOG_DIR}"
-StandardOutput=journal
-StandardError=journal
+__help() {
+  printf '%s %s\nUsage: %s [-h|--help|-V|--version]\n' "$APPNAME" "$VERSION" "$APPNAME"
+  printf 'Downloads and installs the verified Linux binary for %s.\n' "$RUN_USER"
+  printf 'Documentation: %s/../docs/installation.md\n' "$SCRIPT_SRC_DIR"
+}
 
-[Install]
-WantedBy=multi-user.target
-EOF
-            systemctl daemon-reload
-            systemctl enable ${PROJECTNAME}
-            systemctl start ${PROJECTNAME}
-            echo -e "${GREEN}✓ Service installed and started${NC}"
-            echo "  systemctl status ${PROJECTNAME}"
-            echo "  journalctl -u ${PROJECTNAME} -f"
-        else
-            echo -e "${YELLOW}User install: Run manually with: ${PROJECTNAME}${NC}"
-        fi
-        ;;
-    *)
-        echo -e "${YELLOW}Init system ${INIT_SYSTEM} - manual start required${NC}"
-        echo "Run: ${BIN_DIR}/${PROJECTNAME}"
-        ;;
+case "${1:-}" in
+  "") ;;
+  -h | --help)
+    __help
+    exit 0
+    ;;
+  -V | --version)
+    printf '%s %s\n' "$APPNAME" "$VERSION"
+    exit 0
+    ;;
+  *) __die "Unknown argument: $1. Run ${APPNAME} --help." ;;
 esac
 
-echo -e "${GREEN}✓ Installation complete!${NC}"
-echo ""
-echo "Admin credentials: ${CONFIG_DIR}/admin-credentials.txt"
-echo "Configuration: ${CONFIG_DIR}/"
-echo "Data: ${DATA_DIR}/"
-echo "Logs: ${LOG_DIR}/"
+case "$(uname -m)" in
+  x86_64 | amd64) ARCH="amd64" ;;
+  aarch64 | arm64) ARCH="arm64" ;;
+  *) __die "Unsupported Linux architecture: $(uname -m)" ;;
+esac
+
+if [[ "$SET_UID" -eq 0 ]]; then
+  BIN_DIR="/usr/local/bin"
+else
+  BIN_DIR="${HOME}/.local/bin"
+fi
+
+TEMP_ROOT="${TMPDIR:-/tmp}/${PROJECT_ORG}"
+mkdir -p "$TEMP_ROOT"
+umask 077
+INSTALL_TMP=$(mktemp -d "${TEMP_ROOT}/${PROJECT_NAME}-install-XXXXXX")
+trap 'rm -rf "$INSTALL_TMP"' EXIT
+
+ASSET="${PROJECT_NAME}-linux-${ARCH}"
+__download "$ASSET" "${INSTALL_TMP}/${ASSET}"
+__download "sha256.txt" "${INSTALL_TMP}/sha256.txt"
+__verify_checksum "$ASSET"
+
+mkdir -p "$BIN_DIR"
+install -m 0755 "${INSTALL_TMP}/${ASSET}" "${BIN_DIR}/${PROJECT_NAME}"
+printf 'Installed verified binary: %s/%s\n' "$BIN_DIR" "$PROJECT_NAME"
+
+"${BIN_DIR}/${PROJECT_NAME}" --service --install
+
+# ex: ts=2 sw=2 et filetype=sh

@@ -1,0 +1,14 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .lang "nav.breadcrumb"}}"><a href="/">{{t .lang "quote.breadcrumb"}}</a></nav><h1 class="page-title">{{.title}}</h1><p class="page-lead">{{tf .lang "quote.lead" "category" (t .lang (printf "category.%s" .quote.Category))}}</p></header>
+      <article class="section-card" aria-labelledby="quote-content-heading">
+        <h2 id="quote-content-heading">{{t .lang "quote.details"}}</h2>
+        <blockquote>“{{.quote.Quote}}”</blockquote>
+        <footer>{{if .quote.Author}}{{tf .lang "quote.attribution" "author" .quote.Author "category" (t .lang (printf "category.%s" .quote.Category)) "id" .quote.ID}}{{else}}{{tf .lang "quote.attribution_no_author" "category" (t .lang (printf "category.%s" .quote.Category)) "id" .quote.ID}}{{end}}</footer>
+      </article>
+      <p><a href="/server/preferences">{{t .lang "quote.preferences_link"}}</a></p>
+      <nav aria-label="{{t .lang "quote.actions"}}">
+        <a href="/random?category={{urlquery .quote.Category}}">{{tf .lang "quote.another" "category" (t .lang (printf "category.%s" .quote.Category))}}</a>
+        <a href="/random">{{t .lang "quote.random_any"}}</a>
+        <a href="/quotes/{{.quote.ID}}">{{t .lang "quote.link"}}</a>
+      </nav>
+{{end}}

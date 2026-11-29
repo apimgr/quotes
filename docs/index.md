@@ -2,7 +2,7 @@
 
 Quotes is a public read-only application for five embedded collections: general quotes, anime, Chuck Norris facts, dad jokes, and programming quotes. Browse the server-rendered interface or use the REST and GraphQL APIs, the authenticated MCP tools, and the companion `quotes-cli` client.
 
-The application does not provide user accounts or community quote submissions. Its report form accepts abuse, DMCA, privacy, and security reports; anonymous owner tokens support MCP and credential management without creating accounts. The five embedded collections contain original project content created at the project owner's direction, with 30 records per collection. No third-party quote corpus is imported.
+The application does not provide user accounts or community quote submissions. Its report form accepts abuse, DMCA, privacy, and security reports; anonymous owner tokens support MCP and credential management without creating accounts. The five embedded collections contain original project content created at the project owner's direction, with 30 records per collection. The owner dedicates the content to the public domain under CC0 1.0 Universal; where that dedication is not effective, the content is made available under CC0 1.0 Universal. No third-party quote corpus is imported.
 
 ## Quick start
 

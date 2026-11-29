@@ -45,8 +45,9 @@ There are no user accounts. Public browsing, REST, and GraphQL require no authen
 
 | Actor | Access |
 |-------|--------|
-| **Anonymous visitor (browser)** | Full read access to all web pages and API endpoints |
-| **Anonymous API client (curl/CLI)** | Full read access to all API endpoints |
+| **Anonymous visitor (browser)** | Public pages, quote content, and uncredentialed forms; token management, protected metrics, and security-report status require their route-specific credentials |
+| **Anonymous API client (curl/CLI)** | Public read APIs; protected owner actions, MCP, and metrics require their route-specific credentials |
+| **Credentialed client** | Access is scoped by the validated owner, linked, metrics, or report-status credential required by each route |
 | **Server operator** | Configures server via `server.yml` only; no web management interface |
 
 ### Data model & sensitivity
@@ -63,7 +64,7 @@ There are no user accounts. Public browsing, REST, and GraphQL require no authen
 
 Quote records contain no PII. The template-required contact reporting flow handles reporter-submitted PII under its configured retention and delivery rules. Browser preference cookies contain no PII.
 
-The owner, apimgr, declares the five embedded collections theirs. AI writes original content at the owner's direction, and the owner releases it under the project's MIT license. No third-party quote corpus is imported. Each collection currently ships 30 records; every embedded record has `source: "original"`. Future collection updates must preserve the same ownership and attribution boundary.
+The owner, apimgr, declares the five embedded collections theirs. AI writes original content at the owner's direction. The owner dedicates the collections to the public domain under CC0 1.0 Universal; where that dedication is not effective, the content is made available under CC0 1.0 Universal. No third-party quote corpus is imported. Each collection currently ships 30 records; every embedded record has `source: "original"`. Future collection updates must preserve this provenance and public-domain dedication.
 
 ### Trust boundaries & external services
 
@@ -115,7 +116,7 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET | `/api/v1/server/swagger`, `/api/swagger` | None | OpenAPI document and direct alias. |
 | GET, POST | `/api/v1/server/graphql`, `/api/graphql` | None | Read-only GraphQL queries; GET accepts `query`, optional `variables`, and `operationName`. |
 | GET | `/api/healthz` | None | Health compatibility route. |
-| GET | `/api/v1/server/preferences` | None | Read/update browser preferences through cookies. |
+| GET | `/api/v1/server/preferences` | None | Read browser preferences from cookies. |
 | GET | `/api/v1/server/preferences/sync` | None | Export browser preferences. |
 | POST | `/api/v1/server/preferences` | None | Apply validated browser preference values. |
 | GET | `/api/v1/server/preferences/sync/import` | None | Apply validated shared preference values. |
@@ -131,6 +132,7 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET | `/api/v1/server/security` | None | Security reporting channels. |
 | GET | `/api/v1/server/security/policy` | None | Disclosure policy. |
 | GET | `/api/v1/server/security/thanks` | None | Security acknowledgments. |
+| POST | `/api/v1/server/reports/{name}` | None | Public browser CSP and network reports; accepts `application/csp-report` or `application/reports+json` and returns an empty 204 response. |
 | GET | `/server/metrics`, `/server/metrics/prometheus` | Prometheus metrics token | Internal Prometheus exposition. |
 | GET | `/server/metrics/grafana` | Grafana metrics token | Internal Grafana dashboard JSON. |
 | GET | `/server/metrics/loki` | Loki metrics token | Internal recent structured log streams. |
@@ -143,4 +145,4 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET, POST | `/api/v1/server/contact` | None | Report-form description and validated report submission. |
 | GET | `/server/security/report/{tracking_id}` | Report status token | Read the status, maintainer comment, and disclosure date for a submitted security report. |
 
-The browser surface includes `/`, `/random`, `/quotes/{id}`, `/server/about`, `/server/privacy`, `/server/contact`, `/server/help`, `/server/help/mcp`, `/server/terms`, `/server/dpo`, `/server/security`, `/server/healthz`, `/server/preferences`, `/server/preferences/sync`, `/server/preferences/tokens`, `/server/docs/swagger`, and `/server/docs/graphql`. Optional pages disabled by configuration are not registered and return 404.
+The browser surface includes `/`, `/random`, `/quotes/{id}`, `/server/about`, `/server/privacy`, `/server/contact`, `/server/help`, `/server/help/mcp`, `/server/terms`, `/server/dpo`, `/server/security`, `/server/security/policy`, `/server/security/thanks`, `/server/security/report/{tracking_id}`, `/server/healthz`, `/server/preferences`, `/server/preferences/sync`, `/server/preferences/tokens`, `/server/docs/swagger`, and `/server/docs/graphql`. The security-report status page requires its status token. The debug-only `/debug/components` page is available only in debug mode. Optional pages disabled by configuration are not registered and return 404.

@@ -1,0 +1,19 @@
+{{define "content"}}
+<header class="page-header"><h1 class="page-title">{{t .lang "home.title"}}</h1><p class="page-lead">{{t .lang "home.lead"}}</p><p>{{t .lang "home.collections"}}</p></header>
+      <section class="section-card stack" aria-labelledby="quote-filters-heading"><h2 id="quote-filters-heading">{{t .lang "home.find_quote"}}</h2>
+        <nav aria-label="{{t .lang "home.quote_actions"}}"><a href="/random?category={{urlquery .category}}">{{if .category}}{{tf .lang "home.random_category" "category" (t .lang (printf "category.%s" .category))}}{{else}}{{t .lang "home.random_any"}}{{end}}</a></nav>
+        <form class="stack" method="get" action="/">
+          <div class="form-group"><label for="category">{{t .lang "home.collection"}}</label><select id="category" name="category" class="input"><option value="">{{t .lang "home.all_collections"}}</option>{{range $name, $count := .categories}}<option value="{{$name}}" {{if eq $.category $name}}selected{{end}}>{{t $.lang (printf "category.%s" $name)}} ({{$count}})</option>{{end}}</select></div>
+          <div class="form-group"><label for="author">{{t .lang "home.author"}}</label><input id="author" name="author" value="{{.author}}" maxlength="200" class="input"></div>
+          <div class="form-actions"><button class="btn btn-primary" type="submit">{{t .lang "home.filter_quotes"}}</button></div>
+        </form>
+      </section>
+      <section class="section-card stack" aria-labelledby="quote-results-heading"><h2 id="quote-results-heading">{{t .lang "home.results"}}</h2>
+      <p class="text-muted" aria-live="polite">{{tp .lang "plurals.results" .total}}</p><p class="text-muted">{{tf .lang "home.page_of" "page" .page "pages" .pages}}</p>
+      <div class="grid gap-6" role="list" aria-label="{{t .lang "home.quotes_list"}}">
+        {{range .quotes}}<article class="section-card" role="listitem"><h2><a href="/quotes/{{.ID}}">{{tf $.lang "home.quote_number" "id" .ID}}</a></h2><blockquote>“{{.Quote}}”</blockquote><footer>{{if .Author}}{{tf $.lang "home.quote_attribution" "author" .Author "category" (t $.lang (printf "category.%s" .Category))}}{{else}}{{tf $.lang "home.quote_attribution_no_author" "category" (t $.lang (printf "category.%s" .Category))}}{{end}}</footer></article>{{else}}<p class="empty-state" role="listitem">{{t $.lang "home.empty"}}</p>{{end}}
+      </div>
+      <nav class="cluster" aria-label="{{t .lang "home.pagination"}}">{{if gt .page 1}}<a href="/?page={{dec .page}}&amp;limit={{.limit}}&amp;category={{urlquery .category}}&amp;author={{urlquery .author}}">{{t .lang "home.previous"}}</a>{{else}}<span></span>{{end}}{{if lt .page .pages}}<a href="/?page={{inc .page}}&amp;limit={{.limit}}&amp;category={{urlquery .category}}&amp;author={{urlquery .author}}">{{t .lang "home.next"}}</a>{{end}}</nav>
+      </section>
+      <section class="section-card mt-6" aria-labelledby="use-api-heading"><h2 id="use-api-heading">{{t .lang "home.use_api"}}</h2><p><code>GET /api/v1/quotes/random?category=programming</code></p><nav class="cluster" aria-label="{{t .lang "home.resources"}}"><a href="/server/docs/swagger">{{t .lang "home.openapi"}}</a><a href="/server/docs/graphql">{{t .lang "home.graphql"}}</a><a href="/server/help">{{t .lang "home.help_link"}}</a><a href="/server/about">{{t .lang "home.about_link"}}</a><a href="/server/privacy">{{t .lang "home.privacy_link"}}</a><a href="/server/terms">{{t .lang "home.terms_link"}}</a></nav></section>
+{{end}}

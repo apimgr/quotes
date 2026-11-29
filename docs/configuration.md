@@ -181,7 +181,22 @@ Self-hosted Matomo, Piwik, OWA, and Umami require an HTTPS `url`. Fathom and Pla
 # yaml.d/security.yml
 server:
   rate_limit:
-    enabled: true
+    read:
+      requests: 120
+      window: 60
+    write:
+      requests: 10
+      window: 60
+    health:
+      requests: 120
+      window: 60
+    strict:
+      requests: 10
+      window: 900
+    auth_failures:
+      requests: 5
+      window: 900
+    global_burst: 240
   tokens:
     max_linked: 25
 ```
@@ -215,7 +230,7 @@ Email behavior and templates, scheduler tasks, GeoIP filtering, metrics endpoint
 
 ## Platform paths and operations
 
-Use the platform configuration, data, cache, log, and backup directories selected by the application. On Linux, privileged configuration is under `/etc/apimgr/quotes/` and user configuration under `~/.config/apimgr/quotes/`; on macOS, use `/Library/Application Support/apimgr/quotes/` or `~/Library/Application Support/apimgr/quotes/`; on Windows, use `%ProgramData%\apimgr\quotes\` or `%AppData%\apimgr\quotes\`; on BSD, use `/usr/local/etc/apimgr/quotes/` or `~/.config/apimgr/quotes/`. Container deployments use persistent mounts at `/config/quotes/` and `/data/quotes/`; do not assume container paths exist on a native host.
+Use the platform configuration, data, cache, log, and backup directories selected by the application. On Linux, privileged configuration is under `/etc/apimgr/quotes/` and user configuration under `~/.config/apimgr/quotes/`; on macOS, use `/Library/Application Support/apimgr/quotes/` or `~/Library/Application Support/apimgr/quotes/`; on Windows, use `%ProgramData%\apimgr\quotes\` or `%AppData%\apimgr\quotes\`; on BSD, use `/usr/local/etc/apimgr/quotes/` or `~/.config/apimgr/quotes/`. Container deployments use persistent mounts at `/config/quotes/` and `/data/quotes/`; do not assume container paths exist on a native system.
 
 The built-in scheduler persists state in the configured database; do not use cron or an external scheduler. Maintenance commands require operator authorization where specified. The server has no web panel for changing configuration: edit the files and let the watcher reload supported settings. Listener address, port, daemonization, and PID-file changes require a restart.
 
@@ -227,7 +242,7 @@ The built-in scheduler persists state in the configured database; do not use cro
 
 ## Complete settings index
 
-This index covers every configuration key, its YAML value type, and its built-in default. `empty` means unset; secret values are intentionally omitted. Structured map and list defaults are summarized by item count. Platform-dependent paths are described by name rather than expanded for a particular host. The legacy `web-ui`, `web-robots`, and `web-security` prefixes are shown for migration reference; use the canonical `server.branding` and `web.*` sections listed above for new configuration. For configuration examples and behavior, see the sections above.
+This index covers every configuration key, its YAML value type, and its built-in default. `empty` means unset; secret values are intentionally omitted. Structured map and list defaults are summarized by item count. Platform-dependent paths are described by name rather than expanded for a particular machine. The legacy `web-ui`, `web-robots`, and `web-security` prefixes are shown for migration reference; use the canonical `server.branding` and `web.*` sections listed above for new configuration. For configuration examples and behavior, see the sections above.
 
 | Setting | Type | Built-in default |
 |---|---|---|
@@ -429,9 +444,17 @@ This index covers every configuration key, its YAML value type, and its built-in
 | `server.logs.debug.rotate` | `string` | `empty` |
 | `server.logs.debug.keep` | `string` | `empty` |
 | `server.logs.debug.compress` | `bool` | `false` |
-| `server.rate_limit.enabled` | `bool` | `true` |
-| `server.rate_limit.requests` | `int` | `120` |
-| `server.rate_limit.window_seconds` | `int` | `60` |
+| `server.rate_limit.read.requests` | `int` | `120` |
+| `server.rate_limit.read.window` | `int` | `60` seconds |
+| `server.rate_limit.write.requests` | `int` | `10` |
+| `server.rate_limit.write.window` | `int` | `60` seconds |
+| `server.rate_limit.health.requests` | `int` | `120` |
+| `server.rate_limit.health.window` | `int` | `60` seconds |
+| `server.rate_limit.strict.requests` | `int` | `10` |
+| `server.rate_limit.strict.window` | `int` | `900` seconds |
+| `server.rate_limit.auth_failures.requests` | `int` | `5` |
+| `server.rate_limit.auth_failures.window` | `int` | `900` seconds |
+| `server.rate_limit.global_burst` | `int` | `240` per minute |
 | `server.database.driver` | `string` | `sqlite` |
 | `server.database.url` | `string` | `platform-specific SQLite path` |
 | `server.database.token` | `string` | `empty` |

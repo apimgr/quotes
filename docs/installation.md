@@ -123,7 +123,7 @@ chooses and persists one from `64000`–`64999` if none was configured.
 ## CLI
 
 The `quotes-cli` binary requires a server URL unless configured in `cli.yml` or
-with `QUOTES_SERVER_PRIMARY`. Replace `YOUR_SERVER` with the host name of your Quotes instance:
+with `QUOTES_SERVER_PRIMARY`. Replace `YOUR_SERVER` with the DNS name or address of your Quotes instance:
 
 ```sh
 ./quotes-cli --server https://YOUR_SERVER categories
@@ -140,7 +140,7 @@ Development and release builds use the Docker-backed Makefile. See
 ## Overlay network setup
 
 Tor support starts automatically when a `tor` executable is installed and
-available to the server process. Host installations therefore need Tor
+available to the server process. Native installations therefore need Tor
 installed and discoverable on `PATH` (or its path configured in `server.tor`).
 I2P is off by default on bare-metal and VM installs; enable it with
 `server.i2p.enabled`, `I2P_ENABLED`, or the `--i2p` startup flag. I2P needs a

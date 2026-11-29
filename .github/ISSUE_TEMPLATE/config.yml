@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation and operating guidance
+    url: https://apimgr-quotes.readthedocs.io/
+    about: Read the installation, configuration, API, and security guides.
+  - name: Report a source-code vulnerability privately
+    url: https://github.com/apimgr/quotes/security/advisories/new
+    about: Do not post source-code vulnerabilities in public issues.
+  - name: Deployed service security reports
+    url: https://apimgr-quotes.readthedocs.io/security/
+    about: Find the security.txt and security-report routes for a deployed instance.

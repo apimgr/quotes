@@ -6,7 +6,7 @@
 
 Quotes is a public, read-only quote service with a server-rendered browser, REST API, GraphQL endpoint, and companion CLI. Its five embedded collections cover general quotes, anime, Chuck Norris facts, dad jokes, and programming. The service has no user accounts or community quote submissions.
 
-The owner declares the bundled collections as original material created at the owner's direction. Each collection currently contains 30 records, each record is marked `source: "original"`, and the content is released under the project MIT license. No third-party quote corpus is included.
+The owner declares the bundled collections as original material created at the owner's direction and dedicates them to the public domain under CC0 1.0 Universal. Where that dedication is not effective, the content is made available under CC0 1.0 Universal. Each collection currently contains 30 records, each record is marked `source: "original"`. No third-party quote corpus is included.
 
 ## Features
 
@@ -89,7 +89,7 @@ The container listens on port 80. Persist `/config` to retain the generated serv
 
 ## Client
 
-Set the server URL to your Quotes instance with `--server URL`, `QUOTES_SERVER_PRIMARY`, or `server.primary` in the CLI configuration. Quotes has no compiled default server; replace `YOUR_SERVER` below with your server host.
+Set the server URL to your Quotes instance with `--server URL`, `QUOTES_SERVER_PRIMARY`, or `server.primary` in the CLI configuration. Quotes has no compiled default server; replace `YOUR_SERVER` below with your server's DNS name or address.
 
 ```sh
 quotes-cli --server https://YOUR_SERVER random --category programming

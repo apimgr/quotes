@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -11,111 +15,758 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/apimgr/quotes/src/catalog"
+	"github.com/apimgr/quotes/src/common/i18n"
 	"github.com/apimgr/quotes/src/config"
-	"github.com/apimgr/quotes/src/httpapp"
+	"github.com/apimgr/quotes/src/database"
+	"github.com/apimgr/quotes/src/geoip"
+	"github.com/apimgr/quotes/src/logging"
+	"github.com/apimgr/quotes/src/mode"
+	notifications "github.com/apimgr/quotes/src/notification"
+	"github.com/apimgr/quotes/src/overlay"
+	owners "github.com/apimgr/quotes/src/owner"
 	"github.com/apimgr/quotes/src/paths"
+	"github.com/apimgr/quotes/src/scheduler"
+	httpapp "github.com/apimgr/quotes/src/server"
+	"github.com/apimgr/quotes/src/server/metrics"
+	"github.com/apimgr/quotes/src/service"
+	"gopkg.in/yaml.v3"
 )
 
-var (
-	Version      = "dev"
-	CommitID     = "unknown"
-	BuildDate    = "N/A"
-	BuildEpoch   = "0"
-	OfficialSite = ""
-)
+var serverCLILanguage = "en"
+
+func serverCLIText(key string, values map[string]string) string {
+	return i18n.Format(serverCLILanguage, key, values)
+}
+
+func serverCLIError(key string, values map[string]string, cause error) error {
+	message := serverCLIText("cli.server.errors."+key, values)
+	if cause != nil {
+		return fmt.Errorf("%s: %w", message, cause)
+	}
+	return errors.New(message)
+}
+
+func languageFromCLIArgs(args []string) string {
+	for index, arg := range args {
+		if value, found := strings.CutPrefix(arg, "--lang="); found {
+			if language := i18n.Normalize(value); language != "" {
+				return language
+			}
+			return "en"
+		}
+		if arg == "--lang" && index+1 < len(args) {
+			if language := i18n.Normalize(args[index+1]); language != "" {
+				return language
+			}
+			return "en"
+		}
+	}
+	return languageFromEnvironment()
+}
+
+func languageFromEnvironment() string {
+	value := os.Getenv("LC_ALL")
+	if value == "" {
+		value = os.Getenv("LANG")
+	}
+	value = strings.TrimSpace(strings.SplitN(strings.SplitN(value, ".", 2)[0], "@", 2)[0])
+	value = strings.ReplaceAll(value, "_", "-")
+	if language := i18n.Normalize(value); language != "" {
+		return language
+	}
+	return "en"
+}
+
+func flagWasSet(flags *flag.FlagSet, name string) bool {
+	set := false
+	flags.Visit(func(value *flag.Flag) {
+		if value.Name == name {
+			set = true
+		}
+	})
+	return set
+}
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		log.Printf("Error: %v", err)
+	ignoreReloadSignal()
+	err := service.RunWindowsService(func(stop <-chan struct{}) error { return runWithStop(os.Args[1:], stop) })
+	if err != nil {
+		log.Printf("%s: %v", serverCLIText("cli.server.error_prefix", nil), err)
+		var exitErr interface{ ExitCode() int }
+		if errors.As(err, &exitErr) {
+			if exitErr.ExitCode() == 2 {
+				log.Print(serverCLIText("cli.server.help_hint", map[string]string{"binary": filepath.Base(os.Args[0])}))
+			}
+			os.Exit(exitErr.ExitCode())
+		}
 		os.Exit(1)
 	}
 }
 
+func closeWithLog(resource string, close func() error) {
+	if err := close(); err != nil {
+		log.Printf("WARN close %s: %v", resource, err)
+	}
+}
+
+func isExpectedHTTPServerClose(err error) bool {
+	return errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed)
+}
+
+func loggingConfig(source config.LoggingConfig, directory, hostname string) logging.Config {
+	level := strings.TrimSpace(source.Level)
+	if level == "" {
+		level = "debug"
+		if mode.IsProduction() {
+			level = "info"
+		}
+	}
+	return logging.Config{
+		Directory: directory, ProjectName: "quotes", Hostname: hostname, Level: level,
+		Defaults: logging.KindConfig{Custom: source.Defaults.Custom, Rotate: source.Defaults.Rotate, Keep: source.Defaults.Keep},
+		Logs: map[string]logging.KindConfig{
+			logging.KindAccess:   logKindConfig(source.Access),
+			logging.KindServer:   logKindConfig(source.Server),
+			logging.KindError:    logKindConfig(source.Error),
+			logging.KindAudit:    logKindConfig(source.Audit),
+			logging.KindSecurity: logKindConfig(source.Security),
+			logging.KindDebug:    logKindConfig(source.Debug),
+		},
+	}
+}
+
+func logKindConfig(source config.LogKindConfig) logging.KindConfig {
+	enabled := source.Enabled
+	return logging.KindConfig{
+		Enabled: &enabled, Filename: source.Filename, Format: source.Format, Custom: source.Custom,
+		Rotate: source.Rotate, Keep: source.Keep, Compress: source.Compress,
+	}
+}
+
 func run(args []string) error {
+	return runWithStop(args, nil)
+}
+
+func runWithStop(args []string, serviceStop <-chan struct{}) error {
+	serverCLILanguage = languageFromCLIArgs(args)
 	flags := flag.NewFlagSet(filepath.Base(os.Args[0]), flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	port := flags.String("port", "", "HTTP port (overrides server.yml)")
-	address := flags.String("address", "", "Bind address (overrides server.yml)")
-	configPath := flags.String("config", "", "Path to server.yml")
-	showVersion := flags.Bool("version", false, "Show version and build details")
-	flags.BoolVar(showVersion, "v", false, "Show version and build details")
-	debug := flags.Bool("debug", false, "Enable debug logging")
-	color := flags.String("color", "auto", "Color output: auto, yes, no")
-	showStatus := flags.Bool("status", false, "Return success when the service binary is available")
-	if err := flags.Parse(args); err != nil {
-		return err
+	flags.Usage = func() { printServerHelp(filepath.Base(os.Args[0])) }
+	port := flags.String("port", "", serverCLIText("cli.server.flag.port", nil))
+	address := flags.String("address", "", serverCLIText("cli.server.flag.address", nil))
+	configDir := flags.String("config", "", serverCLIText("cli.server.flag.config", nil))
+	dataDir := flags.String("data", "", serverCLIText("cli.server.flag.data", nil))
+	cacheDir := flags.String("cache", "", serverCLIText("cli.server.flag.cache", nil))
+	logDir := flags.String("log", "", serverCLIText("cli.server.flag.log", nil))
+	backupDir := flags.String("backup", "", serverCLIText("cli.server.flag.backup", nil))
+	pidFile := flags.String("pid", "", serverCLIText("cli.server.flag.pid", nil))
+	baseURL := flags.String("baseurl", "", serverCLIText("cli.server.flag.baseurl", nil))
+	daemonize := flags.Bool("daemon", false, serverCLIText("cli.server.flag.daemon", nil))
+	modeName := flags.String("mode", "", serverCLIText("cli.server.flag.mode", nil))
+	showVersion := flags.Bool("version", false, serverCLIText("cli.server.flag.version", nil))
+	flags.BoolVar(showVersion, "v", false, serverCLIText("cli.server.flag.version", nil))
+	debug := flags.Bool("debug", false, serverCLIText("cli.server.flag.debug", nil))
+	color := flags.String("color", "auto", serverCLIText("cli.server.flag.color", nil))
+	lang := flags.String("lang", serverCLILanguage, serverCLIText("cli.server.flag.language", nil))
+	showStatus := flags.Bool("status", false, serverCLIText("cli.server.flag.status", nil))
+	shellCommand := flags.String("shell", "", serverCLIText("cli.server.flag.shell", nil))
+	serviceCommand := flags.Bool("service", false, serverCLIText("cli.server.flag.service", nil))
+	serviceInstall := flags.Bool("install", false, serverCLIText("cli.server.flag.install", nil))
+	serviceUninstall := flags.Bool("uninstall", false, serverCLIText("cli.server.flag.uninstall", nil))
+	serviceDisable := flags.Bool("disable", false, serverCLIText("cli.server.flag.disable", nil))
+	maintenanceCommand := flags.Bool("maintenance", false, serverCLIText("cli.server.flag.maintenance", nil))
+	assumeYes := flags.Bool("yes", false, serverCLIText("cli.server.flag.yes", nil))
+	updateCommand := flags.Bool("update", false, serverCLIText("cli.server.flag.update", nil))
+	i2pEnabled := flags.Bool("i2p", false, serverCLIText("cli.server.flag.i2p", nil))
+	if command, ok := commandHelp(args, "service", "maintenance", "shell", "update"); ok {
+		printCommandHelp(command)
+		return nil
 	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printServerHelp(filepath.Base(os.Args[0]))
+			return nil
+		}
+		return shellCommandError{message: serverCLIText("cli.server.errors.flag_parse", map[string]string{"detail": err.Error()}), code: 2}
+	}
+	if flagWasSet(flags, "lang") {
+		if normalized := i18n.Normalize(*lang); normalized != "" {
+			serverCLILanguage = normalized
+		} else {
+			serverCLILanguage = "en"
+		}
+	}
+	if *shellCommand != "" {
+		var shellFlags []string
+		flags.VisitAll(func(value *flag.Flag) {
+			if len(value.Name) > 1 {
+				shellFlags = append(shellFlags, value.Name)
+			}
+		})
+		if err := serverShellOutput(*shellCommand, flags.Args(), filepath.Base(os.Args[0]), shellFlags, os.Stdout); err != nil {
+			return serverCLIError("shell_command_failed", nil, err)
+		}
+		return nil
+	}
+	dirs, err := paths.Configure(paths.Overrides{Config: *configDir, Data: *dataDir, Cache: *cacheDir, Logs: *logDir, Backup: *backupDir, PID: *pidFile})
+	if err != nil {
+		return serverCLIError("configure_directories", nil, err)
+	}
+	configFile := filepath.Join(dirs.Config, "server.yml")
 	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+		if *serviceCommand && flags.NArg() == 1 {
+			if err := runServiceCommand(flags.Arg(0)); err != nil {
+				return serverCLIError("service_action_failed", map[string]string{"action": flags.Arg(0)}, err)
+			}
+			return nil
+		}
+		if *maintenanceCommand {
+			return maintenanceFailure(runMaintenance(flags.Args(), configFile, *assumeYes))
+		}
+		if *updateCommand {
+			return maintenanceFailure(runUpdateMaintenance(flags.Args(), configFile))
+		}
+		return serverCLIError("unexpected_arguments", map[string]string{"arguments": strings.Join(flags.Args(), " ")}, nil)
+	}
+	if *serviceCommand || *serviceInstall || *serviceUninstall || *serviceDisable {
+		selected := 0
+		for _, value := range []*bool{serviceInstall, serviceUninstall, serviceDisable} {
+			if *value {
+				selected++
+			}
+		}
+		if selected == 0 && *serviceCommand {
+			printCommandHelp("service")
+			return nil
+		}
+		if selected != 1 || !*serviceCommand {
+			return serverCLIError("choose_service_action", nil, nil)
+		}
+		action := "install"
+		if *serviceUninstall {
+			action = "uninstall"
+		}
+		if *serviceDisable {
+			action = "disable"
+		}
+		if err := runServiceCommand(action); err != nil {
+			return serverCLIError("service_action_failed", map[string]string{"action": action}, err)
+		}
+		return nil
+	}
+	if *maintenanceCommand {
+		return serverCLIError("maintenance_command_required", map[string]string{"binary": filepath.Base(os.Args[0])}, nil)
+	}
+	if *updateCommand {
+		return maintenanceFailure(runUpdateMaintenance(nil, configFile))
+	}
+	if i18n.Normalize(*lang) == "" {
+		*lang = "en"
 	}
 	switch strings.ToLower(*color) {
 	case "auto":
 	case "yes":
-		os.Unsetenv("NO_COLOR")
+		if err := os.Unsetenv("NO_COLOR"); err != nil {
+			return serverCLIError("clear_no_color", nil, err)
+		}
 	case "no":
-		os.Setenv("NO_COLOR", "1")
+		if err := os.Setenv("NO_COLOR", "1"); err != nil {
+			return serverCLIError("set_no_color", nil, err)
+		}
 	default:
-		return fmt.Errorf("invalid --color value %q; choose auto, yes, or no", *color)
+		return serverCLIError("invalid_color", map[string]string{"value": *color}, nil)
 	}
-	if *debug {
-		log.SetFlags(log.LstdFlags | log.Lshortfile)
-		os.Setenv("DEBUG", "1")
-	}
+	modeSet, debugSet := false, false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "mode" {
+			modeSet = true
+		}
+		if f.Name == "debug" {
+			debugSet = true
+		}
+	})
 	if *showVersion {
-		fmt.Printf("quotes %s (%s) built %s\nGo: %s\nOS/Arch: %s/%s\nOfficial site: %s\n", Version, CommitID, BuildDate, runtime.Version(), runtime.GOOS, runtime.GOARCH, OfficialSite)
+		fmt.Println(serverCLIText("cli.server.version", map[string]string{
+			"binary": filepath.Base(os.Args[0]), "version": Version, "commit": CommitID,
+			"build_date": BuildDate, "go_version": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH,
+		}))
 		return nil
 	}
 	if *showStatus {
-		fmt.Println("OK")
+		statusConfig := configFile
+		if !flagWasSet(flags, "lang") {
+			serverCLILanguage = configuredServerLanguage(statusConfig, serverCLILanguage)
+		}
+		statusAddress, statusPort, err := configuredListenAddress(statusConfig)
+		if err != nil {
+			return serverCLIError("read_status_config", nil, err)
+		}
+		if *address != "" {
+			statusAddress = *address
+		}
+		if *port != "" {
+			statusPort = *port
+		}
+		body, err := checkServerStatus(statusAddress, statusPort, serverCLILanguage)
+		if err != nil {
+			return serverCLIError("check_server_status", nil, err)
+		}
+		fmt.Println(body)
 		return nil
 	}
 
-	dirs := paths.GetDirectories()
 	if err := paths.EnsureDirectories(dirs); err != nil {
-		return fmt.Errorf("create application directories: %w", err)
+		return serverCLIError("create_application_directories", nil, err)
 	}
-	cfgPath := *configPath
-	if cfgPath == "" {
-		cfgPath = filepath.Join(dirs.Config, "server.yml")
+	cfgPath := configFile
+	_, statErr := os.Stat(cfgPath)
+	firstRun := os.IsNotExist(statErr)
+	if statErr != nil && !firstRun {
+		return serverCLIError("inspect_configuration_file", nil, statErr)
+	}
+	if firstRun {
+		if err := config.SeedFirstRun(cfgPath); err != nil {
+			return serverCLIError("initialize_configuration", nil, err)
+		}
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
+		return serverCLIError("load_configuration", nil, err)
 	}
-	listenAddress := cfg.Server.Address
-	if listenAddress == "" {
-		listenAddress = "0.0.0.0"
+	if !flagWasSet(flags, "lang") {
+		if cfg.Server.I18N.DefaultLanguageConfigured {
+			serverCLILanguage = cfg.Server.I18N.DefaultLanguage
+		} else {
+			serverCLILanguage = languageFromEnvironment()
+		}
 	}
-	listenPort := cfg.Server.Port
+	i2pFlagSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "i2p" {
+			i2pFlagSet = true
+		}
+	})
+	if value, set := os.LookupEnv("I2P_ENABLED"); set {
+		cfg.Server.I2P.Enabled, err = resolveI2PEnabled(cfg.Server.I2P.Enabled, i2pFlagSet, *i2pEnabled, value, true)
+	} else {
+		cfg.Server.I2P.Enabled, err = resolveI2PEnabled(cfg.Server.I2P.Enabled, i2pFlagSet, *i2pEnabled, "", false)
+	}
+	if err != nil {
+		return serverCLIError("resolve_i2p_enabled", nil, err)
+	}
+	if err := mode.Configure(*modeName, modeSet, cfg.Server.Mode, *debug, debugSet); err != nil {
+		return serverCLIError("configure_mode", nil, err)
+	}
+	logger, err := logging.Open(loggingConfig(cfg.Server.Logging, dirs.Logs, cfg.Server.FQDN))
+	if err != nil {
+		return serverCLIError("open_logs", nil, err)
+	}
+	defer closeWithLog("application logs", logger.Close)
+	log.SetOutput(io.MultiWriter(os.Stderr, logger.Writer()))
+	log.SetFlags(0)
+	for _, key := range config.GeneratedSecretKeys() {
+		if err := logger.Audit(logging.AuditRecord{
+			Event: "config.secret_generated", Category: "configuration", Severity: "info",
+			Actor: logging.Actor{Type: "system"}, Details: map[string]any{"key": key}, Result: "success",
+		}); err != nil {
+			log.Printf("ERROR audit generated secret: %v", err)
+		}
+	}
+	if mode.IsDebugEnabled() {
+		log.SetFlags(log.LstdFlags | log.Lshortfile)
+	}
+	listenAddress, listenPort, generatedPort := resolveListenSettings(
+		cfg.Server.Address,
+		cfg.Server.Port,
+		*address,
+		*port,
+		os.Getenv("LISTEN"),
+		os.Getenv("PORT"),
+	)
 	if listenPort == "" {
-		listenPort = "8080"
+		listenPort = paths.DefaultPort()
 	}
-	if *address != "" {
-		listenAddress = *address
+	if generatedPort {
+		cfg.Server.Port = listenPort
+		if err := config.Save(); err != nil {
+			return serverCLIError("save_generated_port", nil, err)
+		}
 	}
-	if *port != "" {
-		listenPort = *port
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "pid" {
+			cfg.Server.PIDFile = true
+		}
+	})
+	if *baseURL != "" {
+		cfg.Server.BaseURL = *baseURL
+	}
+	if (*daemonize || cfg.Server.Daemonize) && runtime.GOOS == "windows" {
+		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.daemon_unsupported", nil))
+		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.start_foreground", nil))
+	} else if (*daemonize || cfg.Server.Daemonize) && serviceStop == nil && !paths.IsRunningInContainer() && os.Getenv("_DAEMON_CHILD") != "1" {
+		parent, err := daemonizeProcess(args)
+		if err != nil {
+			return serverCLIError("daemonize", nil, err)
+		}
+		if parent {
+			return nil
+		}
 	}
 	if strings.Contains(listenPort, ":") {
-		return fmt.Errorf("port must contain only a port number")
+		return serverCLIError("invalid_port", nil, nil)
 	}
 	if err := validateListenAddress(listenAddress, listenPort); err != nil {
-		return err
+		return serverCLIError("invalid_listen_address", nil, err)
+	}
+	portNumber, _ := strconv.Atoi(listenPort)
+	if portNumber < 1024 && !service.IsElevated() {
+		if !service.CanEscalate() {
+			return serverCLIError("privileged_port", map[string]string{"port": listenPort}, nil)
+		}
+		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.elevation_prompt", map[string]string{"port": listenPort}))
+		if !confirmYes() {
+			return serverCLIError("elevation_declined", nil, nil)
+		}
+		if err := service.ExecElevated(os.Args); err != nil {
+			return serverCLIError("elevate_process", nil, err)
+		}
+		return nil
 	}
 	store, err := catalog.LoadEmbedded()
 	if err != nil {
-		return fmt.Errorf("load quote catalog: %w", err)
+		return serverCLIError("load_quote_catalog", nil, err)
 	}
 
+	serverAddress := net.JoinHostPort(listenAddress, listenPort)
+	listener, err := net.Listen("tcp", serverAddress)
+	if err != nil {
+		return serverCLIError("listen", map[string]string{"address": serverAddress}, err)
+	}
+	if err := service.PrepareRuntimeIdentity(dirs.Config, dirs.Data, dirs.Database, dirs.Cache, dirs.Logs, dirs.Backup, filepath.Dir(dirs.PID)); err != nil {
+		_ = listener.Close()
+		return serverCLIError("prepare_service_identity", nil, err)
+	}
+	pidPath := ""
+	if cfg.Server.PIDFile && !paths.IsRunningInContainer() {
+		pidPath = dirs.PID
+		if _, _, err := paths.CheckPIDFile(pidPath); err != nil {
+			_ = listener.Close()
+			return serverCLIError("check_pid_file", nil, err)
+		}
+		if err := paths.AcquirePIDFile(pidPath); err != nil {
+			_ = listener.Close()
+			return serverCLIError("acquire_pid_file", nil, err)
+		}
+		defer func() {
+			if err := paths.RemovePIDFile(pidPath); err != nil {
+				log.Printf("remove PID file: %v", err)
+			}
+		}()
+	}
+	legacySecrets, err := config.LegacyDatabaseSecrets(filepath.Join(dirs.Config, "secrets.yml"))
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("read_legacy_database_secrets", nil, err)
+	}
+	databaseStore, err := database.OpenConfiguredWithLegacySecrets(cfg.Server.Database.Driver, cfg.Server.Database.URL, cfg.Server.Database.Token, database.Pool{}, legacySecrets)
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("open_database", nil, err)
+	}
+	for _, key := range databaseStore.GeneratedSecretNames() {
+		if err := logger.Audit(logging.AuditRecord{
+			Event: "config.secret_generated", Category: "configuration", Severity: "info",
+			Actor: logging.Actor{Type: "system"}, Details: map[string]any{"key": key}, Result: "success",
+		}); err != nil {
+			log.Printf("ERROR audit generated database secret: %v", err)
+		}
+	}
+	if len(legacySecrets) > 0 {
+		if err := config.RemoveLegacyDatabaseSecrets(filepath.Join(dirs.Config, "secrets.yml")); err != nil {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return serverCLIError("remove_legacy_database_secrets", nil, err)
+		}
+	}
+	defer func() { closeWithLog("application database", databaseStore.Close) }()
+	cacheTimeout, parseErr := time.ParseDuration(cfg.Server.Cache.Timeout)
+	if parseErr != nil || cacheTimeout <= 0 {
+		cacheTimeout = 5 * time.Second
+	}
+	cacheTTL, parseErr := time.ParseDuration(cfg.Server.Cache.TTL)
+	if parseErr != nil || cacheTTL <= 0 {
+		cacheTTL = time.Hour
+	}
+	cacheCtx, cacheCancel := context.WithTimeout(context.Background(), cacheTimeout)
+	cache, cacheErr := database.OpenCache(cacheCtx, database.CacheConfig{
+		Type: cfg.Server.Cache.Type, URL: cfg.Server.Cache.URL, Host: cfg.Server.Cache.Host,
+		Port: cfg.Server.Cache.Port, Username: cfg.Server.Cache.Username, Password: cfg.Server.Cache.Password,
+		DB: cfg.Server.Cache.DB, TLS: cfg.Server.Cache.TLS, TLSSkipVerify: cfg.Server.Cache.TLSSkipVerify,
+		TLSCA: cfg.Server.Cache.TLSCA, TLSCert: cfg.Server.Cache.TLSCert, TLSKey: cfg.Server.Cache.TLSKey,
+		ConfigDir: dirs.Config, PoolSize: cfg.Server.Cache.PoolSize, MinIdle: cfg.Server.Cache.MinIdle,
+		Timeout: cacheTimeout, Prefix: cfg.Server.Cache.Prefix, TTL: cacheTTL,
+	})
+	cacheCancel()
+	if cacheErr != nil {
+		log.Printf("WARN configured cache unavailable; using in-process cache: %v", cacheErr)
+		cache, cacheErr = database.OpenCache(context.Background(), database.CacheConfig{Type: "memory", Prefix: cfg.Server.Cache.Prefix, TTL: cacheTTL})
+		if cacheErr != nil {
+			_ = listener.Close()
+			return serverCLIError("initialize_fallback_cache", nil, cacheErr)
+		}
+	}
+	if cache != nil {
+		defer func() { closeWithLog("application cache", cache.Close) }()
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpapp.FlushHealthStats(ctx, databaseStore); err != nil {
+			log.Printf("health stats shutdown flush failed")
+		}
+	}()
+	mailCtx, mailCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	notifier, err := notifications.Start(mailCtx, notifications.Config{
+		SMTP:     notifications.SMTPConfig{Host: cfg.Server.Notifications.Email.SMTP.Host, Port: cfg.Server.Notifications.Email.SMTP.Port, Username: cfg.Server.Notifications.Email.SMTP.Username, Password: cfg.Server.Notifications.Email.SMTP.Password, TLS: cfg.Server.Notifications.Email.SMTP.TLS},
+		FromName: cfg.Server.Notifications.Email.From.Name, FromEmail: cfg.Server.Notifications.Email.From.Email, ReplyTo: cfg.Server.Notifications.Email.ReplyTo,
+		AppName: "Quotes", AppURL: cfg.Server.BaseURL, FQDN: cfg.Server.FQDN, ConfigDir: dirs.Config, Language: cfg.Server.I18N.DefaultLanguage,
+	}, func(level, event string, fields map[string]string) {
+		log.Printf("level=%s event=%s fields=%v", level, event, fields)
+	})
+	mailCancel()
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("initialize_notifications", nil, err)
+	}
+	defer func() { closeWithLog("notification service", notifier.Close) }()
+	var metricsRegistry *metrics.Registry
+	if cfg.Server.Metrics.Enabled {
+		tokens := cfg.Server.Metrics.Auth.Tokens
+		if tokens == nil {
+			tokens = make(map[string]string)
+		}
+		var generatedMetricTokens []string
+		for _, name := range []string{"prometheus", "grafana", "loki"} {
+			if strings.TrimSpace(tokens[name]) == "" {
+				tokens[name], err = metrics.GenerateToken()
+				if err != nil {
+					_ = listener.Close()
+					return serverCLIError("generate_metrics_token", nil, err)
+				}
+				generatedMetricTokens = append(generatedMetricTokens, "server.metrics.auth.tokens."+name)
+			}
+		}
+		if err := config.SaveMetricsTokens(filepath.Join(dirs.Config, "secrets.yml"), tokens); err != nil {
+			_ = listener.Close()
+			return serverCLIError("save_metrics_tokens", nil, err)
+		}
+		for _, key := range generatedMetricTokens {
+			if err := logger.Audit(logging.AuditRecord{
+				Event: "config.secret_generated", Category: "configuration", Severity: "info",
+				Actor: logging.Actor{Type: "system"}, Details: map[string]any{"key": key}, Result: "success",
+			}); err != nil {
+				log.Printf("ERROR audit generated metric token: %v", err)
+			}
+		}
+		cfg.Server.Metrics.Auth.Tokens = tokens
+		maxAge, parseErr := time.ParseDuration(cfg.Server.Metrics.Loki.MaxAge)
+		if parseErr != nil || maxAge <= 0 {
+			maxAge = time.Hour
+		}
+		metricConfig := metrics.Config{ProjectName: "quotes", Version: Version, Commit: CommitID, BuildDate: BuildDate, DataDir: dirs.Data, Tokens: tokens, AllowUnauthenticated: cfg.Server.Metrics.Auth.AllowUnauthenticated, IncludeSystem: cfg.Server.Metrics.IncludeSystem, IncludeRuntime: cfg.Server.Metrics.IncludeRuntime, LokiMaxEntries: cfg.Server.Metrics.Loki.MaxEntries, LokiMaxAge: maxAge}
+		metricsRegistry, err = metrics.New(metricConfig)
+		if err != nil {
+			_ = listener.Close()
+			return serverCLIError("initialize_metrics", nil, err)
+		}
+		defer metricsRegistry.Close()
+		var quoteCount int64
+		for _, count := range store.Categories() {
+			quoteCount += int64(count)
+		}
+		metricsRegistry.SetBusinessCounts(quoteCount, quoteCount)
+	}
+	cookieMaxAge, err := tokenCookieDuration(cfg.Server.Tokens.CookieMaxAge)
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("invalid_owner_cookie_lifetime", nil, err)
+	}
+	ownerService, err := owners.NewWithPolicy(databaseStore, cfg.Server.EncryptionKey, owners.Policy{MaxLinked: cfg.Server.Tokens.MaxLinked, CookieMaxAge: cookieMaxAge, IdlePurgeDays: cfg.Server.Tokens.IdlePurgeDays})
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("initialize_owner_tokens", nil, err)
+	}
+	geoManager, geoErr := geoip.Open(filepath.Join(dirs.Security, "geoip"))
+	if geoErr != nil {
+		log.Printf("GeoIP is unavailable; requests will fail open: %v", geoErr)
+		geoManager = nil
+	}
+	if geoManager != nil {
+		defer func() { closeWithLog("GeoIP manager", geoManager.Close) }()
+		if !geoManager.Available(geoip.CountryDatabase) {
+			log.Printf("GeoIP country database is missing; country filtering is skipped until geoip_update succeeds")
+		}
+	}
+	timezone := cfg.Server.Scheduler.Timezone
+	if timezone == "" {
+		timezone = "America/New_York"
+	}
+	if _, zoneErr := time.LoadLocation(timezone); zoneErr != nil {
+		log.Printf("WARN invalid server.scheduler.timezone %q; using America/New_York", timezone)
+		timezone = "America/New_York"
+		if _, fallbackErr := time.LoadLocation(timezone); fallbackErr != nil {
+			log.Printf("WARN scheduler default timezone unavailable; using UTC")
+			timezone = "UTC"
+		}
+	}
+	catchUpWindow, err := time.ParseDuration(cfg.Server.Scheduler.CatchUpWindow)
+	if err != nil || catchUpWindow < 0 {
+		log.Printf("WARN invalid server.scheduler.catch_up_window; using 1h")
+		catchUpWindow = time.Hour
+	}
+	schedulerRunner, err := scheduler.NewWithStore(databaseStore, timezone, catchUpWindow)
+	if err != nil {
+		_ = listener.Close()
+		return serverCLIError("initialize_scheduler", nil, err)
+	}
+	if metricsRegistry != nil {
+		schedulerRunner.SetObserver(func(name, status string, duration time.Duration, running bool, lastRun time.Time) {
+			metricsRegistry.RecordScheduler(name, status, duration, running, lastRun)
+		})
+	}
+	appCtx, appCancel := context.WithCancel(context.Background())
+	defer appCancel()
+	var appHandler http.Handler
+	i2pManager := overlay.NewI2PManager(appCtx, cfg.Server.I2P, dirs.Config, dirs.Data, dirs.Logs, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if appHandler == nil {
+			cookieLanguage := ""
+			if cookie, cookieErr := r.Cookie("lang"); cookieErr == nil {
+				cookieLanguage = cookie.Value
+			}
+			language := i18n.ResolveAvailable(r.URL.Query().Get("lang"), cookieLanguage, r.Header.Get("Accept-Language"), cfg.Server.I18N.DefaultLanguage, cfg.Server.I18N.AvailableLanguages)
+			http.Error(w, i18n.Translate(language, "errors.api.unavailable"), http.StatusServiceUnavailable)
+			return
+		}
+		appHandler.ServeHTTP(w, r)
+	}))
+	torManager := overlay.NewTorManager(appCtx, cfg.Server.Tor)
+	for name, task := range cfg.Server.Scheduler.Tasks {
+		if name == "tor_health" && !overlay.TorInstalled(cfg.Server.Tor.Binary) {
+			continue
+		}
+		if name == "i2p_health" && !cfg.Server.I2P.Enabled {
+			continue
+		}
+		var callback func() error
+		switch name {
+		case "token_cleanup":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := ownerService.PurgeIdleOwners(ctx); err != nil {
+					return serverCLIError("purge_idle_owners", nil, err)
+				}
+				return databaseStore.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM captcha_challenges WHERE expires_at <= ?`), time.Now().UTC().Format(time.RFC3339Nano))
+					return err
+				})
+			}
+		case "geoip_update":
+			if geoManager != nil {
+				callback = func() error {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+					defer cancel()
+					return geoManager.Update(ctx)
+				}
+			}
+		case "backup_daily":
+			callback = func() error {
+				limits, err := service.ParseBackupLimits(cfg.Server.Restore)
+				if err != nil {
+					return err
+				}
+				options := service.BackupOptions{Password: cfg.Server.Backup.EncryptionPassword, Retention: cfg.Server.Backup.Retention, Limits: limits, Compliance: complianceEnabled(cfg.Server.Compliance), ExternalTLS: map[string]string{"cert": cfg.Server.SSL.Cert, "key": cfg.Server.SSL.Key}}
+				_, err = service.CreateBackupWithOptions("", false, false, Version, options)
+				return err
+			}
+		case "update_check":
+			callback = func() error {
+				_, err := service.CheckForUpdate(context.Background(), Version, cfg.Server.Update.Branch, buildEpoch())
+				return err
+			}
+		case "security_cleanup":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cutoff := time.Now().UTC().AddDate(0, 0, -365).Format(time.RFC3339)
+				return databaseStore.Write(ctx, func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM security_reports WHERE closed_at IS NOT NULL AND closed_at <= ?`), cutoff)
+					return err
+				})
+			}
+		case "healthcheck_self":
+			callback = func() error {
+				host := listenAddress
+				if host == "::" || host == "0.0.0.0" {
+					host = "127.0.0.1"
+				}
+				requestCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "http://"+net.JoinHostPort(host, listenPort)+"/api/v1/server/healthz", nil)
+				if err != nil {
+					return err
+				}
+				response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+				if err != nil {
+					return err
+				}
+				defer func() { closeWithLog("health response body", response.Body.Close) }()
+				if response.StatusCode != http.StatusOK {
+					return serverCLIError("health_check_http", map[string]string{"status": strconv.Itoa(response.StatusCode)}, nil)
+				}
+				return nil
+			}
+		case "tor_health":
+			callback = func() error {
+				state := torManager.Status()
+				if state.Running && state.State == "healthy" {
+					return nil
+				}
+				return torManager.Restart()
+			}
+		case "i2p_health":
+			callback = func() error {
+				state := i2pManager.Status()
+				if state.Running && (state.State == "running" || state.State == "healthy") {
+					return nil
+				}
+				return i2pManager.Restart()
+			}
+		}
+		if callback == nil {
+			continue
+		}
+		retryDelay := time.Duration(0)
+		if task.RetryDelay != "" {
+			retryDelay, _ = time.ParseDuration(task.RetryDelay)
+		}
+		if err := schedulerRunner.RegisterTask(name, task.Schedule, task.Enabled, task.RetryOnFail, retryDelay, callback); err != nil {
+			_ = listener.Close()
+			return serverCLIError("register_scheduler_task", map[string]string{"name": name}, err)
+		}
+	}
+	appHandler = httpapp.NewHandlerWithDependencies(store, Version, buildStamp(), cfg.Server.RateLimit, cfg.Server.Token, databaseStore, ownerService, cfg.Server.BaseURL, cfg.Server.TrustedProxies, geoManager, geoip.Policy{Enabled: cfg.Server.GeoIP.Enabled, DenyCountries: cfg.Server.GeoIP.DenyCountries, AllowCountries: cfg.Server.GeoIP.AllowCountries}, httpapp.HandlerDependencies{Metrics: metricsRegistry, Notifications: notifier, Scheduler: schedulerRunner, I2P: i2pManager, Tor: torManager, Cache: cache, EncryptionKey: cfg.Server.EncryptionKey, BuildCommit: CommitID, BuildDate: BuildDate, Logger: logger})
 	server := &http.Server{
-		Addr:              net.JoinHostPort(listenAddress, listenPort),
-		Handler:           httpapp.NewHandler(store, Version, cfg.Server.RateLimit),
+		Addr:              serverAddress,
+		Handler:           appHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -123,9 +774,41 @@ func run(args []string) error {
 		MaxHeaderBytes:    1 << 20,
 	}
 	serverErrors := make(chan error, 1)
+	if err := torManager.Start(); err != nil {
+		_ = listener.Close()
+		return serverCLIError("start_tor", nil, err)
+	}
+	defer func() { closeWithLog("Tor manager", torManager.Close) }()
+	if err := i2pManager.Start(); err != nil {
+		_ = listener.Close()
+		return serverCLIError("start_i2p", nil, err)
+	}
+	defer func() { closeWithLog("I2P manager", i2pManager.Close) }()
+	schedulerRunner.Start()
+	defer schedulerRunner.Stop()
+	if token := config.TakeGeneratedOperatorTokenDisclosure(); token != "" {
+		fmt.Printf("%s\n", serverCLIText("cli.server.operator_token", map[string]string{"token": token}))
+	}
 	go func() {
-		log.Printf("Quotes API v%s listening on %s", Version, server.Addr)
-		serverErrors <- server.ListenAndServe()
+		log.Print(serverCLIText("cli.server.listening", map[string]string{"version": Version, "address": server.Addr}))
+		serverErrors <- server.Serve(listener)
+	}()
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if backend := torManager.BackendListener(); backend != nil {
+				if err := server.Serve(backend); err != nil && !isExpectedHTTPServerClose(err) {
+					serverErrors <- serverCLIError("serve_tor_backend", nil, err)
+				}
+				return
+			}
+			select {
+			case <-appCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
 	}()
 
 	shutdown := make(chan os.Signal, 1)
@@ -133,31 +816,372 @@ func run(args []string) error {
 	defer signal.Stop(shutdown)
 	select {
 	case err := <-serverErrors:
-		if err != nil && err != http.ErrServerClosed {
-			return fmt.Errorf("serve HTTP: %w", err)
+		if err != nil && !isExpectedHTTPServerClose(err) {
+			return serverCLIError("serve_http", nil, err)
 		}
 		return nil
 	case <-shutdown:
+	case <-serviceStop:
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
-		return fmt.Errorf("shut down HTTP server: %w", err)
+		return serverCLIError("shutdown_http", nil, err)
 	}
-	if err := <-serverErrors; err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("serve HTTP: %w", err)
+	if err := <-serverErrors; err != nil && !isExpectedHTTPServerClose(err) {
+		return serverCLIError("serve_http", nil, err)
 	}
 	return nil
 }
 
+func resolveI2PEnabled(configValue, flagSet, flagValue bool, envValue string, envSet bool) (bool, error) {
+	if flagSet {
+		return flagValue, nil
+	}
+	if !envSet {
+		return configValue, nil
+	}
+	return config.ParseBoolOrDefault("I2P_ENABLED", envValue, configValue), nil
+}
+
+func resolveListenSettings(configAddress, configPort, flagAddress, flagPort, envAddress, envPort string) (string, string, bool) {
+	address := configAddress
+	if envAddress != "" {
+		address = strings.Trim(envAddress, "[]")
+	}
+	if flagAddress != "" {
+		address = flagAddress
+	}
+	if address == "" {
+		address = "::"
+	}
+
+	port := configPort
+	if envPort != "" {
+		port = envPort
+	}
+	if flagPort != "" {
+		port = flagPort
+	}
+	generatedPort := configPort == "" && envPort == "" && flagPort == ""
+	return address, port, generatedPort
+}
+
+func configuredListenAddress(configFile string) (string, string, error) {
+	address, port := "127.0.0.1", "8080"
+	data, err := os.ReadFile(configFile)
+	if err != nil && !os.IsNotExist(err) {
+		return "", "", serverCLIError("read_status_config", nil, err)
+	}
+	var values struct {
+		Server struct {
+			Address string `yaml:"address"`
+			Port    string `yaml:"port"`
+		} `yaml:"server"`
+	}
+	if len(data) > 0 {
+		if err := yaml.Unmarshal(data, &values); err != nil {
+			return address, port, nil
+		}
+	}
+	address, port, _ = resolveListenSettings(values.Server.Address, values.Server.Port, "", "", os.Getenv("LISTEN"), os.Getenv("PORT"))
+	if address == "" {
+		address = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8080"
+	}
+	if address == "0.0.0.0" {
+		address = "127.0.0.1"
+	}
+	if address == "::" {
+		address = "127.0.0.1"
+	}
+	return address, port, nil
+}
+
+func configuredServerLanguage(configFile, fallback string) string {
+	language, configured := serverLanguageFromFile(configFile)
+	dropInDirectory := filepath.Join(filepath.Dir(configFile), "yaml.d")
+	entries, err := os.ReadDir(dropInDirectory)
+	if err == nil {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			name := entry.Name()
+			extension := strings.ToLower(filepath.Ext(name))
+			if strings.HasPrefix(name, ".") || entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || (extension != ".yml" && extension != ".yaml") {
+				continue
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if nextLanguage, found := serverLanguageFromFile(filepath.Join(dropInDirectory, name)); found {
+				language, configured = nextLanguage, true
+			}
+		}
+	}
+	if configured {
+		return language
+	}
+	return fallback
+}
+
+func serverLanguageFromFile(path string) (string, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	var values map[string]interface{}
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		return "", false
+	}
+	server, ok := values["server"].(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	i18nValues, ok := server["i18n"].(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	value, configured := i18nValues["default_language"]
+	if !configured {
+		return "", false
+	}
+	language, ok := value.(string)
+	if !ok {
+		return "en", true
+	}
+	if normalized := i18n.Normalize(language); normalized != "" {
+		return normalized, true
+	}
+	return "en", true
+}
+
+func checkServerStatus(address, port string, languages ...string) (string, error) {
+	if err := validateListenAddress(address, port); err != nil {
+		return "", serverCLIError("invalid_status_address", nil, err)
+	}
+	client := http.Client{Timeout: 3 * time.Second}
+	request, err := http.NewRequest(http.MethodGet, "http://"+net.JoinHostPort(address, port)+"/server/healthz", nil)
+	if err != nil {
+		return "", serverCLIError("create_status_request", nil, err)
+	}
+	request.Header.Set("Accept", "text/plain")
+	if len(languages) > 0 && i18n.Normalize(languages[0]) != "" {
+		request.Header.Set("Accept-Language", i18n.Normalize(languages[0]))
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", serverCLIError("server_unhealthy", nil, err)
+	}
+	defer func() { closeWithLog("server health response body", response.Body.Close) }()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if err != nil {
+		return "", serverCLIError("read_server_health_response", nil, err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", serverCLIError("server_unhealthy_http", map[string]string{"status": strconv.Itoa(response.StatusCode)}, nil)
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return serverCLIText("cli.server.status_ok", nil), nil
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+func commandHelp(args []string, commands ...string) (string, bool) {
+	for i := 0; i+1 < len(args); i++ {
+		next := args[i+1]
+		if next != "--help" && next != "-h" && next != "help" {
+			continue
+		}
+		for _, command := range commands {
+			if args[i] == "--"+command {
+				return command, true
+			}
+		}
+	}
+	return "", false
+}
+
+func printCommandHelp(command string) {
+	switch command {
+	case "shell":
+		_ = serverShellOutput("help", nil, filepath.Base(os.Args[0]), nil, os.Stdout)
+	case "service":
+		installed, state, autoStart, pid := service.Status()
+		binary := filepath.Base(os.Args[0])
+		fmt.Println(serverCLIText("cli.server.command_help.service", map[string]string{"binary": binary}))
+		fmt.Println(serverCLIText("cli.server.service_status", map[string]string{"installed": localServiceState(installed), "state": localServiceState(state), "auto_start": localServiceState(autoStart)}))
+		if pid != "" {
+			fmt.Println(serverCLIText("cli.server.service_pid", map[string]string{"pid": pid}))
+		}
+	case "maintenance":
+		fmt.Println(serverCLIText("cli.server.command_help.maintenance_title", nil))
+		fmt.Println(serverCLIText("cli.server.command_help.maintenance", map[string]string{"binary": filepath.Base(os.Args[0])}))
+	case "update":
+		fmt.Println(serverCLIText("cli.server.command_help.update_title", nil))
+		fmt.Println(serverCLIText("cli.server.command_help.update", map[string]string{"binary": filepath.Base(os.Args[0])}))
+	default:
+		fmt.Println(serverCLIText("cli.server.command_help.unavailable", map[string]string{"binary": filepath.Base(os.Args[0]), "command": command}))
+	}
+}
+
+func localServiceState(value string) string {
+	key := strings.ToLower(strings.TrimSpace(value))
+	switch key {
+	case "installed":
+		return serverCLIText("cli.server.service_state.installed", nil)
+	case "not installed":
+		return serverCLIText("cli.server.service_state.not_installed", nil)
+	case "running":
+		return serverCLIText("cli.server.service_state.running", nil)
+	case "stopped":
+		return serverCLIText("cli.server.service_state.stopped", nil)
+	case "enabled":
+		return serverCLIText("cli.server.service_state.enabled", nil)
+	case "disabled":
+		return serverCLIText("cli.server.service_state.disabled", nil)
+	default:
+		return value
+	}
+}
+
+func runServiceCommand(action string) error {
+	service.SetLanguage(serverCLILanguage)
+	if service.RequiresElevation(action) {
+		if !service.CanEscalate() {
+			return serverCLIError("service_elevation_unavailable", nil, nil)
+		}
+		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.service_elevation_prompt", nil))
+		if !confirmYes() {
+			return serverCLIError("service_elevation_declined", nil, nil)
+		}
+		return service.ExecElevated(os.Args)
+	}
+	switch action {
+	case "help":
+		printCommandHelp("service")
+		return nil
+	case "start":
+		if err := service.Start(); err != nil {
+			return serverCLIError("service_start_failed", nil, err)
+		}
+		return nil
+	case "stop":
+		if err := service.Stop(); err != nil {
+			return serverCLIError("service_stop_failed", nil, err)
+		}
+		return nil
+	case "restart":
+		if err := service.Restart(); err != nil {
+			return serverCLIError("service_restart_failed", nil, err)
+		}
+		return nil
+	case "reload":
+		if err := service.Reload(); err != nil {
+			return serverCLIError("service_reload_failed", nil, err)
+		}
+		return nil
+	case "install":
+		dirs := paths.GetDirectories()
+		if err := paths.EnsureDirectories(dirs); err != nil {
+			return serverCLIError("create_service_directories", nil, err)
+		}
+		if err := service.EnsureRuntimeAccount(dirs.Data); err != nil {
+			return serverCLIError("service_account_setup_failed", nil, err)
+		}
+		if err := service.Install(); err != nil {
+			return serverCLIError("service_install_failed", nil, err)
+		}
+		if err := service.Start(); err != nil {
+			return serverCLIError("service_start_failed", nil, err)
+		}
+		return nil
+	case "disable":
+		if err := service.Disable(); err != nil {
+			return serverCLIError("service_disable_failed", nil, err)
+		}
+		return nil
+	case "uninstall":
+		if !confirmServiceUninstall() {
+			return serverCLIError("service_uninstall_cancelled", nil, nil)
+		}
+		if err := service.Uninstall(); err != nil {
+			return serverCLIError("service_uninstall_failed", nil, err)
+		}
+		dirs := paths.GetDirectories()
+		if err := service.RemoveManagedServiceAccount(dirs.Data); err != nil {
+			return serverCLIError("remove_service_account", nil, err)
+		}
+		for _, directory := range []string{dirs.Config, dirs.Data, dirs.Cache, dirs.Logs, dirs.Backup, filepath.Dir(dirs.PID)} {
+			if directory == "" {
+				continue
+			}
+			if err := os.RemoveAll(directory); err != nil {
+				return serverCLIError("remove_service_data", map[string]string{"directory": directory}, err)
+			}
+		}
+		fmt.Println(serverCLIText("cli.server.service_uninstalled", map[string]string{"binary_path": service.GetBinaryPath()}))
+		return nil
+	default:
+		return serverCLIError("unknown_service_action", map[string]string{"action": action, "binary": filepath.Base(os.Args[0])}, nil)
+	}
+}
+
+func confirmServiceUninstall() bool {
+	fmt.Fprintln(os.Stderr, serverCLIText("cli.server.uninstall_prompt", nil))
+	return confirmYes()
+}
+
+func confirmYes() bool {
+	answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	return err == nil && strings.EqualFold(strings.TrimSpace(answer), "y")
+}
+
+func confirmTypedYes() bool {
+	answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	return err == nil && strings.TrimSpace(answer) == "yes"
+}
+
+func buildStamp() string {
+	version := strings.TrimSpace(Version)
+	if version == "" {
+		version = "dev"
+	}
+	commit := strings.TrimSpace(CommitID)
+	if commit == "" || commit == "unknown" {
+		return version
+	}
+	return version + "-" + commit
+}
+
+func tokenCookieDuration(value string) (time.Duration, error) {
+	value = strings.TrimSpace(value)
+	for suffix, multiplier := range map[string]time.Duration{"y": 365 * 24 * time.Hour, "w": 7 * 24 * time.Hour, "d": 24 * time.Hour} {
+		if strings.HasSuffix(value, suffix) {
+			count, err := strconv.Atoi(strings.TrimSuffix(value, suffix))
+			if err != nil || count < 1 {
+				return 0, serverCLIError("invalid_cookie_lifetime", map[string]string{"value": value}, nil)
+			}
+			return time.Duration(count) * multiplier, nil
+		}
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return 0, serverCLIError("invalid_cookie_lifetime", map[string]string{"value": value}, nil)
+	}
+	return duration, nil
+}
+
 func validateListenAddress(address, port string) error {
 	if address == "" {
-		return fmt.Errorf("bind address cannot be empty")
+		return serverCLIError("empty_bind_address", nil, nil)
 	}
 	portNumber, err := strconv.Atoi(port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
-		return fmt.Errorf("port must be an integer from 1 to 65535")
+		return serverCLIError("invalid_port_range", nil, nil)
 	}
 	return nil
 }

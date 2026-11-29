@@ -1,41 +1,63 @@
-# nginx proxy address - http://172.17.0.1:18080
+# nginx proxy address - http://172.17.0.1:64581
 
-name: quotes-test
+name: quotes
 
 x-logging: &default-logging
-  driver: json-file
   options:
     max-size: "5m"
     max-file: "1"
+  driver: json-file
 
 services:
   quotes:
-    image: quotes:test
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    container_name: quotes-test
+    image: ghcr.io/apimgr/quotes:devel
+    pull_policy: always
+    container_name: quotes-app
     hostname: quotes
     restart: "no"
     logging: *default-logging
     environment:
       PORT: 80
+      DEBUG: true
+      MODE: development
       TZ: ${TZ:-America/New_York}
+      DATABASE_DIR: /data/db/sqlite
+      CACHE_URL: valkey://quotes-cache:6379
     volumes:
-      - ./volumes/config:/config
-      - ./volumes/data:/data
+      - ./volumes/config:/config:z
+      - ./volumes/data:/data:z
     ports:
-      - "172.17.0.1:18080:80"
+      - "172.17.0.1:64581:80"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/server/healthz"]
+      test: ["CMD", "/usr/local/bin/quotes", "--status"]
       interval: 10s
       timeout: 5s
       retries: 3
       start_period: 90s
+    depends_on:
+      quotes-cache:
+        condition: service_healthy
     networks:
-      - quotes-test
+      - quotes
+
+  quotes-cache:
+    image: valkey/valkey:alpine
+    pull_policy: always
+    container_name: quotes-cache
+    restart: "no"
+    logging: *default-logging
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - quotes
 
 networks:
-  quotes-test:
-    driver: bridge
-    name: quotes-test
+  quotes:
+    name: quotes
+    external: false

@@ -68,6 +68,31 @@ This software includes the following third-party libraries and web assets:
 | modernc.org/mathutil | v1.7.1 | BSD-3-Clause | 2014 The mathutil Authors |
 | modernc.org/memory | v1.12.1 | BSD-3-Clause | 2017 The Memory Authors |
 | modernc.org/sqlite | v1.61.0 | BSD-3-Clause | 2017 The Sqlite Authors |
+| github.com/aymanbagabas/go-osc52/v2 | v2.0.1 | MIT | 2022 Ayman Bagabas |
+| github.com/charmbracelet/bubbletea | v1.3.10 | MIT | 2020-2025 Charmbracelet, Inc. |
+| github.com/charmbracelet/colorprofile | v0.2.3-0.20250311203215-f60798e515dc | MIT | 2020-2024 Charmbracelet, Inc. |
+| github.com/charmbracelet/lipgloss | v1.1.0 | MIT | 2021-2023 Charmbracelet, Inc. |
+| github.com/charmbracelet/x/ansi | v0.10.1 | MIT | 2023 Charmbracelet, Inc. |
+| github.com/charmbracelet/x/cellbuf | v0.0.13-0.20250311204145-2c3ea96c31dd | MIT | 2023 Charmbracelet, Inc. |
+| github.com/charmbracelet/x/term | v0.2.1 | MIT | 2023 Charmbracelet, Inc. |
+| github.com/coregx/signals | v0.1.1 | MIT | 2025 Andy Goryachev |
+| github.com/go-webgpu/goffi | v0.6.8 | MIT | 2025-2026 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/gg | v0.52.6 | MIT | 2025 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/gogpu | v0.54.1 | MIT | 2025 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/gpucontext | v0.31.3 | MIT | 2026 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/gputypes | v0.8.2 | MIT | 2026 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/naga | v0.21.4 | MIT | 2025 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/ui | v0.1.55 | MIT | 2025 Andrey Kolkov and GoGPU Contributors |
+| github.com/gogpu/wgpu | v0.34.9 | MIT | 2025 Andrey Kolkov and GoGPU Contributors |
+| github.com/lucasb-eyer/go-colorful | v1.2.0 | MIT | 2013 Lucas Beyer |
+| github.com/mattn/go-isatty | v0.0.24 | MIT | Yasuhiro Matsumoto |
+| github.com/mattn/go-runewidth | v0.0.16 | MIT | 2016 Yasuhiro Matsumoto |
+| github.com/muesli/ansi | v0.0.0-20230316100256-276c6243b2f6 | MIT | 2021 Christian Muehlhaeuser |
+| github.com/muesli/cancelreader | v0.2.2 | MIT | 2022 Erik Geiser and Christian Muehlhaeuser |
+| github.com/muesli/termenv | v0.16.0 | MIT | 2019 Christian Muehlhaeuser |
+| github.com/rivo/uniseg | v0.4.7 | MIT | 2019 Oliver Kuederle |
+| github.com/xo/terminfo | v0.0.0-20220910002029-abceb7e1c41e | MIT | 2016 Anmol Sethi |
+| golang.org/x/image | v0.45.0 | BSD-3-Clause | 2009 The Go Authors |
 | github.com/chromedp/cdproto | v0.157.8 | MIT | 2016-2026 Kenneth Shaw |
 | github.com/chromedp/chromedp | v0.20.1 | MIT | 2016-2026 Kenneth Shaw |
 | github.com/chromedp/chromedp/remote | v0.2.0 | MIT | 2016-2026 Kenneth Shaw |
@@ -78,7 +103,9 @@ This software includes the following third-party libraries and web assets:
 | sapics/ip-location-db (`iptoasn-asn`, `iptoasn-country`) | current embedded snapshot | PDDL | iptoasn.com contributors |
 | DB-IP City (`dbip-city`) | current embedded snapshot | CC BY 4.0 | DB-IP.com |
 
-Original content, owned by apimgr, written with AI assistance at the owner's direction, released under the project's MIT license. This includes the five embedded quote and joke collections; each record's provenance key is `original`.
+The five embedded quote and joke collections are original content written with AI assistance at apimgr's direction. apimgr dedicates this content to the public domain under CC0 1.0 Universal; where that dedication is not effective, the content is made available under CC0 1.0 Universal. Each record's provenance key is `original`. The software and its documentation remain under the MIT license above.
+
+CC0 1.0 Universal: <https://creativecommons.org/publicdomain/zero/1.0/>
 
 BSD-3-Clause: neither the names of the copyright holders nor the names of their contributors may be used to endorse or promote products derived from this software without specific prior written permission.
 

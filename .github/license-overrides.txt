@@ -1,0 +1,1 @@
+modernc.org/mathutil BSD-3-Clause apimgr reviewed the upstream v1.7.1 LICENSE at https://gitlab.com/cznic/mathutil/-/raw/v1.7.1/LICENSE on 2026-11-27

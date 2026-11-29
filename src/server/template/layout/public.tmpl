@@ -1,0 +1,13 @@
+{{define "public.tmpl"}}<!doctype html>
+<html lang="{{.lang}}" dir="{{.dir}}" class="theme-{{.theme}}">
+<head>{{template "head" .}}</head>
+<body data-theme="{{.theme}}" data-toast-duration="{{toastDuration}}" data-toast-warning-duration="{{toastWarningDuration}}">
+{{template "public.header" .}}
+<div id="toast-container" class="toast-container" role="region" aria-live="polite" aria-label="{{t .lang "notification.container"}}" data-dismiss-label="{{t .lang "notification.dismiss"}}"></div>
+<main id="main-content"><div class="container {{.containerClass}}">{{template "content" .}}</div></main>
+<nav id="mobile-navigation" class="nav-panel" aria-label="{{t .lang "nav.main_navigation"}}"><label class="nav-close btn btn-ghost" for="nav-toggle" role="button" tabindex="0">{{t .lang "nav.close_navigation"}}</label><a class="nav-link" href="/" {{if eq .currentPath "/"}}aria-current="page"{{end}}>{{t .lang "nav.home"}}</a><a class="nav-link" href="/server/docs/swagger" {{if eq .currentPath "/server/docs/swagger"}}aria-current="page"{{end}}>{{t .lang "nav.api_docs"}}</a><a class="nav-link" href="/server/help" {{if eq .currentPath "/server/help"}}aria-current="page"{{end}}>{{t .lang "nav.help"}}</a></nav>
+<label id="mobile-navigation-overlay" class="nav-overlay" for="nav-toggle" aria-label="{{t .lang "nav.close_navigation"}}"></label>
+{{template "public.footer" .}}
+{{template "scripts" .}}
+</body>
+</html>{{end}}

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Quotes">
+  <rect width="512" height="512" rx="104" fill="#101720"/>
+  <path d="M112 128h288a32 32 0 0 1 32 32v176a32 32 0 0 1-32 32H261l-72 56v-56h-77a32 32 0 0 1-32-32V160a32 32 0 0 1 32-32Z" fill="#d78245"/>
+  <path d="M160 224h32v80h-32zm80-32h32v112h-32zm80 56h32v56h-32z" fill="#101720"/>
+</svg>

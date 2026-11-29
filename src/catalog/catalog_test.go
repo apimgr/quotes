@@ -17,8 +17,8 @@ func TestLoadEmbeddedCatalog(t *testing.T) {
 	}
 	total := 0
 	for _, name := range Names() {
-		if counts[name] == 0 {
-			t.Errorf("category %q has no records", name)
+		if counts[name] < 25 {
+			t.Errorf("category %q has %d records, want at least 25", name, counts[name])
 		}
 		total += counts[name]
 	}
@@ -34,20 +34,40 @@ func TestLoadEmbeddedCatalog(t *testing.T) {
 			t.Fatalf("incomplete quote: %#v", quote)
 		}
 	}
+	for _, category := range Names() {
+		records, _, err := store.List(category, "", 1, counts[category])
+		if err != nil {
+			t.Fatalf("list %s collection: %v", category, err)
+		}
+		seen := make(map[string]struct{}, len(records))
+		for _, record := range records {
+			if _, ok := seen[record.Quote]; ok {
+				t.Errorf("%s collection contains duplicate text %q", category, record.Quote)
+			}
+			seen[record.Quote] = struct{}{}
+		}
+	}
 }
 
 func TestNewRejectsInvalidCollections(t *testing.T) {
 	valid := fixtureCollections()
 	for _, tc := range []struct {
-		name string
+		name   string
 		mutate func(map[string][]byte)
-		want string
+		want   string
 	}{
 		{"missing", func(collections map[string][]byte) { delete(collections, CategoryAnime) }, "missing anime"},
 		{"empty", func(collections map[string][]byte) { collections[CategoryAnime] = []byte("[]") }, "empty"},
 		{"malformed", func(collections map[string][]byte) { collections[CategoryAnime] = []byte("{") }, "parse anime"},
 		{"invalid ID", func(collections map[string][]byte) { collections[CategoryAnime] = []byte(`[{"id":0,"quote":"x"}]`) }, "invalid record"},
 		{"missing text", func(collections map[string][]byte) { collections[CategoryAnime] = []byte(`[{"id":1}]`) }, "invalid record"},
+		{"missing provenance", func(collections map[string][]byte) { collections[CategoryAnime] = []byte(`[{"id":1,"quote":"x"}]`) }, "invalid record"},
+		{"missing category", func(collections map[string][]byte) {
+			collections[CategoryAnime] = []byte(`[{"id":1,"quote":"x","source":"original"}]`)
+		}, "invalid record"},
+		{"wrong category", func(collections map[string][]byte) {
+			collections[CategoryAnime] = []byte(`[{"id":1,"quote":"x","category":"quotes","source":"original"}]`)
+		}, "invalid record"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collections := cloneCollections(valid)
@@ -120,7 +140,7 @@ func TestGetAndRandom(t *testing.T) {
 func fixtureCollections() map[string][]byte {
 	collections := make(map[string][]byte, len(categoryNames))
 	for index, category := range categoryNames {
-		record := map[string]interface{}{"id": 1, "quote": "Example quote", "category": "group"}
+		record := map[string]interface{}{"id": 1, "quote": "Example quote", "category": category, "source": "original"}
 		if category == CategoryAnime {
 			record["character"] = "Character 2"
 		}

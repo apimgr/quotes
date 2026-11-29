@@ -1,54 +1,641 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
+	"github.com/apimgr/quotes/src/common/i18n"
+	"github.com/apimgr/quotes/src/paths"
 	"gopkg.in/yaml.v3"
 )
 
 // Config represents the complete server configuration
 type Config struct {
 	Server      ServerConfig      `yaml:"server"`
+	CLI         CLIConfig         `yaml:"cli"`
+	Data        DataConfig        `yaml:"data"`
+	Web         WebConfig         `yaml:"web"`
 	WebUI       WebUIConfig       `yaml:"web-ui"`
 	WebRobots   WebRobotsConfig   `yaml:"web-robots"`
 	WebSecurity WebSecurityConfig `yaml:"web-security"`
 }
 
+// WebConfig contains settings for generated discovery documents.
+type WebConfig struct {
+	LLMS     LLMSConfig            `yaml:"llms"`
+	Security WebSecurityConfig     `yaml:"security"`
+	Sitemap  SitemapConfig         `yaml:"sitemap"`
+	CSP      CSPConfig             `yaml:"csp"`
+	Reports  ReportsConfig         `yaml:"reports"`
+	Headers  SecurityHeadersConfig `yaml:"headers"`
+	HSTS     HSTSConfig            `yaml:"hsts"`
+}
+
+// HSTSConfig controls the transport security policy on HTTPS responses.
+type HSTSConfig struct {
+	Enabled           bool  `yaml:"enabled"`
+	MaxAgeSeconds     int64 `yaml:"max_age_seconds"`
+	IncludeSubdomains bool  `yaml:"include_subdomains"`
+	Preload           bool  `yaml:"preload"`
+}
+
+// SecurityHeadersConfig contains browser-report sampling controls.
+type SecurityHeadersConfig struct {
+	COOP                    string              `yaml:"coop"`
+	COEP                    string              `yaml:"coep"`
+	CORP                    string              `yaml:"corp"`
+	OriginAgentCluster      bool                `yaml:"origin_agent_cluster"`
+	CrossDomainPolicies     string              `yaml:"cross_domain_policies"`
+	DNSPrefetchControl      string              `yaml:"dns_prefetch_control"`
+	HonorSecGPC             bool                `yaml:"honor_sec_gpc"`
+	HonorDNT                bool                `yaml:"honor_dnt"`
+	SecFetchValidation      bool                `yaml:"sec_fetch_validation"`
+	ServerTimingInDebugOnly bool                `yaml:"server_timing_in_debug_only"`
+	ClearSiteData           ClearSiteDataConfig `yaml:"clear_site_data"`
+	NEL                     NELConfig           `yaml:"nel"`
+}
+
+// ClearSiteDataConfig controls browser storage clearing for security events.
+type ClearSiteDataConfig struct {
+	OnTokenRevocation   bool `yaml:"on_token_revocation"`
+	OnConsentWithdrawal bool `yaml:"on_consent_withdrawal"`
+	ExecutionContexts   bool `yaml:"execution_contexts"`
+}
+
+// NELConfig controls Network Error Logging report sampling.
+type NELConfig struct {
+	Enabled           bool    `yaml:"enabled"`
+	MaxAgeSeconds     int64   `yaml:"max_age_seconds"`
+	IncludeSubdomains bool    `yaml:"include_subdomains"`
+	SampleRate        float64 `yaml:"sample_rate"`
+}
+
+// ReportsConfig controls public browser-report ingestion limits.
+type ReportsConfig struct {
+	RateLimitPerMinute  int `yaml:"rate_limit_per_minute"`
+	RateLimitPerIPBurst int `yaml:"rate_limit_per_ip_burst"`
+}
+
+// CSPConfig controls per-directive Content Security Policy extensions.
+type CSPConfig struct {
+	Enabled                bool    `yaml:"enabled"`
+	Mode                   string  `yaml:"mode"`
+	DefaultSrcExtra        string  `yaml:"default_src_extra"`
+	ScriptSrcExtra         string  `yaml:"script_src_extra"`
+	StyleSrcExtra          string  `yaml:"style_src_extra"`
+	ImgSrcExtra            string  `yaml:"img_src_extra"`
+	FontSrcExtra           string  `yaml:"font_src_extra"`
+	ConnectSrcExtra        string  `yaml:"connect_src_extra"`
+	MediaSrcExtra          string  `yaml:"media_src_extra"`
+	WorkerSrcExtra         string  `yaml:"worker_src_extra"`
+	ManifestSrcExtra       string  `yaml:"manifest_src_extra"`
+	FrameSrcExtra          string  `yaml:"frame_src_extra"`
+	FrameAncestorsExtra    string  `yaml:"frame_ancestors_extra"`
+	BaseURIExtra           string  `yaml:"base_uri_extra"`
+	FormActionExtra        string  `yaml:"form_action_extra"`
+	ObjectSrcExtra         string  `yaml:"object_src_extra"`
+	DefaultSrcOverride     string  `yaml:"default_src_override"`
+	ScriptSrcOverride      string  `yaml:"script_src_override"`
+	StyleSrcOverride       string  `yaml:"style_src_override"`
+	ImgSrcOverride         string  `yaml:"img_src_override"`
+	FontSrcOverride        string  `yaml:"font_src_override"`
+	ConnectSrcOverride     string  `yaml:"connect_src_override"`
+	MediaSrcOverride       string  `yaml:"media_src_override"`
+	WorkerSrcOverride      string  `yaml:"worker_src_override"`
+	ManifestSrcOverride    string  `yaml:"manifest_src_override"`
+	FrameSrcOverride       string  `yaml:"frame_src_override"`
+	FrameAncestorsOverride string  `yaml:"frame_ancestors_override"`
+	BaseURIOverride        string  `yaml:"base_uri_override"`
+	FormActionOverride     string  `yaml:"form_action_override"`
+	ObjectSrcOverride      string  `yaml:"object_src_override"`
+	ReportsEnabled         bool    `yaml:"reports_enabled"`
+	ReportsSampleRate      float64 `yaml:"reports_sample_rate"`
+}
+
+// SitemapConfig limits dynamically generated sitemap chunks.
+type SitemapConfig struct {
+	MaxURLs       int  `yaml:"max_urls"`
+	IncludeImages bool `yaml:"include_images"`
+}
+
+// LLMSConfig controls optional detail in the required llms.txt document.
+type LLMSConfig struct {
+	IncludeEndpoints bool                `yaml:"include_endpoints"`
+	IncludeSchemas   bool                `yaml:"include_schemas"`
+	CustomSections   []LLMSCustomSection `yaml:"custom_sections"`
+}
+
+// LLMSCustomSection is operator supplied Markdown appended to llms.txt.
+type LLMSCustomSection struct {
+	Title   string `yaml:"title"`
+	Content string `yaml:"content"`
+}
+
 // ServerConfig contains server-related settings
 type ServerConfig struct {
-	Port         string        `yaml:"port"`
-	FQDN         string        `yaml:"fqdn"`
-	Address      string        `yaml:"address"`
-	Mode         string        `yaml:"mode"`
-	UpdateBranch string        `yaml:"update_branch"`
-	Metrics      MetricsConfig   `yaml:"metrics"`
-	Logging      LoggingConfig   `yaml:"logging"`
-	RateLimit    RateLimitConfig `yaml:"rate_limit"`
+	Port           string                    `yaml:"port"`
+	FQDN           string                    `yaml:"fqdn"`
+	Address        string                    `yaml:"address"`
+	BaseURL        string                    `yaml:"baseurl"`
+	PIDFile        bool                      `yaml:"pidfile"`
+	Daemonize      bool                      `yaml:"daemonize"`
+	Mode           string                    `yaml:"mode"`
+	CSRF           CSRFConfig                `yaml:"csrf"`
+	Update         UpdateConfig              `yaml:"update"`
+	Tokens         TokenPolicyConfig         `yaml:"tokens"`
+	TrustedProxies TrustedProxiesConfig      `yaml:"trusted_proxies"`
+	Backup         BackupConfig              `yaml:"backup"`
+	Restore        RestoreConfig             `yaml:"restore"`
+	Compliance     ComplianceConfig          `yaml:"compliance"`
+	Privacy        PrivacyConfig             `yaml:"privacy"`
+	Tracking       TrackingConfig            `yaml:"tracking"`
+	Branding       BrandingConfig            `yaml:"branding"`
+	Pages          PagesConfig               `yaml:"pages"`
+	SSL            SSLConfig                 `yaml:"ssl"`
+	Metrics        MetricsConfig             `yaml:"metrics"`
+	Notifications  ServerNotificationsConfig `yaml:"notifications"`
+	Contact        ContactConfig             `yaml:"contact"`
+	Healthz        HealthzConfig             `yaml:"healthz"`
+	GeoIP          GeoIPConfig               `yaml:"geoip"`
+	Tor            TorConfig                 `yaml:"tor"`
+	I2P            I2PConfig                 `yaml:"i2p"`
+	Scheduler      SchedulerConfig           `yaml:"scheduler"`
+	Logging        LoggingConfig             `yaml:"logs"`
+	RateLimit      RateLimitConfig           `yaml:"rate_limit"`
+	I18N           I18NConfig                `yaml:"i18n"`
+	Database       DatabaseConfig            `yaml:"database"`
+	Cache          CacheConfig               `yaml:"cache"`
+	Security       ServerSecurityConfig      `yaml:"security"`
+	Token          string                    `yaml:"token"`
+	EncryptionKey  []byte                    `yaml:"-"`
+}
+
+// CSRFConfig controls frontend-only double-submit validation.
+type CSRFConfig struct {
+	Enabled     bool     `yaml:"enabled"`
+	Secure      string   `yaml:"secure"`
+	ExemptPaths []string `yaml:"exempt_paths"`
+}
+
+// I18NConfig controls the default and enabled request languages.
+type I18NConfig struct {
+	DefaultLanguage           string   `yaml:"default_language"`
+	AvailableLanguages        []string `yaml:"available_languages"`
+	DefaultLanguageConfigured bool     `yaml:"-"`
+}
+
+// DatabaseConfig selects the local SQLite database or remote libSQL service.
+type DatabaseConfig struct {
+	Driver string `yaml:"driver"`
+	URL    string `yaml:"url"`
+	Token  string `yaml:"token"`
+}
+
+// CacheConfig configures the optional in-process or shared cache.
+type CacheConfig struct {
+	Type          string `yaml:"type"`
+	URL           string `yaml:"url"`
+	Host          string `yaml:"host"`
+	Port          int    `yaml:"port"`
+	Username      string `yaml:"username"`
+	Password      string `yaml:"password"`
+	DB            int    `yaml:"db"`
+	TLS           bool   `yaml:"tls"`
+	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
+	TLSCA         string `yaml:"tls_ca"`
+	TLSCert       string `yaml:"tls_cert"`
+	TLSKey        string `yaml:"tls_key"`
+	PoolSize      int    `yaml:"pool_size"`
+	MinIdle       int    `yaml:"min_idle"`
+	Timeout       string `yaml:"timeout"`
+	Prefix        string `yaml:"prefix"`
+	TTL           string `yaml:"ttl"`
+}
+
+type UpdateConfig struct {
+	Branch        string `yaml:"branch"`
+	AutoInstall   bool   `yaml:"auto_install"`
+	DeferDays     int    `yaml:"defer_days"`
+	CLIMinVersion string `yaml:"cli_min_version"`
+}
+
+// CLIConfig configures the public client binary distribution surface.
+type CLIConfig struct {
+	BinaryDownload CLIBinaryDownloadConfig `yaml:"binary_download"`
+}
+
+// CLIBinaryDownloadConfig controls the release directory and download auth.
+type CLIBinaryDownloadConfig struct {
+	Dir         string `yaml:"dir"`
+	RequireAuth bool   `yaml:"require_auth"`
+}
+
+type TokenPolicyConfig struct {
+	MaxLinked     int    `yaml:"max_linked"`
+	CookieMaxAge  string `yaml:"cookie_max_age"`
+	IdlePurgeDays int    `yaml:"idle_purge_days"`
+}
+
+type TrustedProxiesConfig struct {
+	Additional     []string `yaml:"additional"`
+	ClientIPHeader string   `yaml:"client_ip_header"`
+}
+
+type BackupConfig struct {
+	Encryption         BackupEncryptionConfig `yaml:"encryption"`
+	EncryptionPassword string                 `yaml:"encryption_password"`
+	Retention          BackupRetentionConfig  `yaml:"retention"`
+}
+
+type BackupEncryptionConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+type BackupRetentionConfig struct {
+	MaxBackups   int    `yaml:"max_backups"`
+	KeepWeekly   int    `yaml:"keep_weekly"`
+	KeepMonthly  int    `yaml:"keep_monthly"`
+	KeepYearly   int    `yaml:"keep_yearly"`
+	MaxTotalSize string `yaml:"max_total_size"`
+}
+
+type RestoreConfig struct {
+	MaxArchiveSize  string `yaml:"max_archive_size"`
+	MaxExpandedSize string `yaml:"max_expanded_size"`
+	MaxFiles        int    `yaml:"max_files"`
+	MaxFileSize     string `yaml:"max_file_size"`
+	MaxRatio        int    `yaml:"max_ratio"`
+}
+
+type ComplianceConfig struct {
+	GDPR     bool `yaml:"gdpr"`
+	CCPA     bool `yaml:"ccpa"`
+	HIPAA    bool `yaml:"hipaa"`
+	SOC2     bool `yaml:"soc2"`
+	PCIDSS   bool `yaml:"pci_dss"`
+	ISO27001 bool `yaml:"iso27001"`
+	FedRAMP  bool `yaml:"fedramp"`
+	LGPD     bool `yaml:"lgpd"`
+	PIPEDA   bool `yaml:"pipeda"`
+	APPI     bool `yaml:"appi"`
+	PDPA     bool `yaml:"pdpa"`
+}
+
+type PrivacyConfig struct {
+	Data       PrivacyDataConfig       `yaml:"data"`
+	Retention  PrivacyRetentionConfig  `yaml:"retention"`
+	Consent    PrivacyConsentConfig    `yaml:"consent"`
+	Cookies    PrivacyCookiesConfig    `yaml:"cookies"`
+	ThirdParty PrivacyThirdPartyConfig `yaml:"third_party"`
+}
+
+// TrackingConfig selects the optional analytics provider disclosed to visitors.
+type TrackingConfig struct {
+	Type string `yaml:"type"`
+	ID   string `yaml:"id"`
+	URL  string `yaml:"url"`
+}
+
+type PrivacyDataConfig struct {
+	Sold           bool                   `yaml:"sold"`
+	StoredOnServer bool                   `yaml:"stored_on_server"`
+	Sharing        []PrivacySharingConfig `yaml:"sharing"`
+}
+
+type PrivacySharingConfig struct {
+	Condition string `yaml:"condition"`
+	When      string `yaml:"when"`
+	Data      string `yaml:"data"`
+}
+
+type PrivacyRetentionConfig struct {
+	Period            LocalizedTextConfig `yaml:"period"`
+	ExportAvailable   bool                `yaml:"export_available"`
+	DeletionAvailable bool                `yaml:"deletion_available"`
+}
+
+type PrivacyCookiesConfig struct {
+	Essential   PrivacyCookieConfig          `yaml:"essential"`
+	Preferences PrivacyCookieConfig          `yaml:"preferences"`
+	Analytics   PrivacyAnalyticsCookieConfig `yaml:"analytics"`
+}
+
+type PrivacyCookieConfig struct {
+	Enabled     bool   `yaml:"enabled"`
+	Description string `yaml:"description"`
+}
+
+type PrivacyAnalyticsCookieConfig struct {
+	Enabled                  bool   `yaml:"enabled"`
+	Description              string `yaml:"description"`
+	DescriptionSuffixNotSold string `yaml:"description_suffix_not_sold"`
+	DescriptionSuffixSold    string `yaml:"description_suffix_sold"`
+}
+
+type PrivacyThirdPartyConfig struct {
+	Services []PrivacyThirdPartyServiceConfig `yaml:"services"`
+}
+
+type PrivacyThirdPartyServiceConfig struct {
+	Name      string `yaml:"name"`
+	Purpose   string `yaml:"purpose"`
+	DataSent  string `yaml:"data_sent"`
+	PolicyURL string `yaml:"policy_url"`
+}
+
+type PrivacyConsentConfig struct {
+	ShowUntilAcknowledged bool                 `yaml:"show_until_acknowledged"`
+	Message               string               `yaml:"message"`
+	MessageIfSold         string               `yaml:"message_if_sold"`
+	Policy                PrivacyPolicyConfig  `yaml:"policy"`
+	Buttons               PrivacyButtonsConfig `yaml:"buttons"`
+	ShowPreferences       bool                 `yaml:"show_preferences"`
+	PreferencesText       string               `yaml:"preferences_text"`
+}
+
+type PrivacyPolicyConfig struct {
+	Text    string `yaml:"text"`
+	URL     string `yaml:"url"`
+	Version string `yaml:"version"`
+}
+
+type PrivacyButtonsConfig struct {
+	Decline string `yaml:"decline"`
+	Accept  string `yaml:"accept"`
+}
+
+type SSLConfig struct {
+	Cert        string            `yaml:"cert"`
+	Key         string            `yaml:"key"`
+	LetsEncrypt LetsEncryptConfig `yaml:"letsencrypt"`
+}
+
+type LetsEncryptConfig struct {
+	DNSCredentials string `yaml:"dns_credentials"`
+}
+
+type ServerSecurityConfig struct {
+	EncryptionKey        string `yaml:"encryption_key"`
+	EncryptionKeyVersion int    `yaml:"encryption_key_version"`
+}
+
+type DataConfig struct {
+	CVE CVEConfig `yaml:"cve"`
+}
+
+type CVEConfig struct {
+	APIKey string `yaml:"api_key"`
+}
+
+// BrandingConfig holds operator supplied page content.
+type BrandingConfig struct {
+	Title       string                `yaml:"title,omitempty"`
+	Tagline     string                `yaml:"tagline,omitempty"`
+	Description string                `yaml:"description,omitempty"`
+	Content     BrandingContentConfig `yaml:"content"`
+}
+
+type BrandingContentConfig struct {
+	Header  *PageContentConfig `yaml:"header,omitempty"`
+	About   *PageContentConfig `yaml:"about,omitempty"`
+	Privacy *PageContentConfig `yaml:"privacy,omitempty"`
+	Footer  *PageContentConfig `yaml:"footer,omitempty"`
+	Terms   *PageContentConfig `yaml:"terms,omitempty"`
+}
+
+// PageContentConfig stores one page body in Markdown, HTML, or plain text.
+type PageContentConfig struct {
+	Format string              `yaml:"format"`
+	Body   LocalizedTextConfig `yaml:"body"`
+}
+
+// LocalizedTextConfig accepts a single string or language-keyed strings.
+type LocalizedTextConfig struct {
+	Text      string            `yaml:"-"`
+	Languages map[string]string `yaml:"-"`
+}
+
+func (c *LocalizedTextConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
+		c.Text = node.Value
+		c.Languages = nil
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("body must be a string or language-to-string mapping")
+	}
+	values := make(map[string]string, len(node.Content)/2)
+	seen := make(map[string]bool, len(node.Content)/2)
+	for i := 0; i < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+			return fmt.Errorf("body language entries must map strings to strings")
+		}
+		if seen[key.Value] {
+			return fmt.Errorf("body language key %q is duplicated", key.Value)
+		}
+		seen[key.Value] = true
+		values[key.Value] = value.Value
+	}
+	c.Text = ""
+	c.Languages = values
+	return nil
+}
+
+func (c LocalizedTextConfig) MarshalYAML() (interface{}, error) {
+	if len(c.Languages) > 0 {
+		return c.Languages, nil
+	}
+	return c.Text, nil
+}
+
+type PagesConfig struct {
+	Help    HelpPagesConfig   `yaml:"help"`
+	Contact ContactPageConfig `yaml:"contact"`
+}
+
+type ContactPageConfig struct {
+	CaptchaSecretKey string `yaml:"captcha_secret_key"`
+}
+
+type HelpPagesConfig struct {
+	Content string `yaml:"content"`
+	MCP     string `yaml:"mcp"`
 }
 
 // MetricsConfig contains metrics settings
 type MetricsConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	Endpoint      string `yaml:"endpoint"`
-	IncludeSystem bool   `yaml:"include_system"`
-	IncludeApp    bool   `yaml:"include_app"`
+	Enabled         bool              `yaml:"enabled"`
+	Root            MetricsRootConfig `yaml:"root"`
+	Auth            MetricsAuthConfig `yaml:"auth"`
+	IncludeSystem   bool              `yaml:"include_system"`
+	IncludeRuntime  bool              `yaml:"include_runtime"`
+	Loki            MetricsLokiConfig `yaml:"loki"`
+	DurationBuckets []float64         `yaml:"duration_buckets"`
+	SizeBuckets     []float64         `yaml:"size_buckets"`
 }
 
-// RateLimitConfig controls the public API's per-client abuse protection.
+type MetricsRootConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+type MetricsAuthConfig struct {
+	AllowUnauthenticated bool              `yaml:"allow_unauthenticated"`
+	Tokens               map[string]string `yaml:"tokens"`
+}
+type MetricsLokiConfig struct {
+	MaxEntries int    `yaml:"max_entries"`
+	MaxAge     string `yaml:"max_age"`
+}
+
+type ServerNotificationsConfig struct {
+	WebUI WebUINotificationsConfig `yaml:"webui"`
+	Email EmailConfig              `yaml:"email"`
+}
+type WebUINotificationsConfig struct {
+	Position        string `yaml:"position"`
+	Duration        int    `yaml:"duration"`
+	WarningDuration int    `yaml:"warning_duration"`
+}
+type EmailConfig struct {
+	SMTP    SMTPConfig      `yaml:"smtp"`
+	From    EmailFromConfig `yaml:"from"`
+	ReplyTo string          `yaml:"reply_to"`
+}
+type SMTPConfig struct {
+	Host     string `yaml:"host"`
+	Port     string `yaml:"port"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	TLS      string `yaml:"tls"`
+}
+type EmailFromConfig struct {
+	Name  string `yaml:"name"`
+	Email string `yaml:"email"`
+}
+
+type ContactConfig struct {
+	Admin    ContactRecipientConfig `yaml:"admin"`
+	Security ContactRecipientConfig `yaml:"security"`
+	Abuse    ContactRecipientConfig `yaml:"abuse"`
+	General  ContactRecipientConfig `yaml:"general"`
+	DPO      ContactRecipientConfig `yaml:"dpo"`
+}
+type ContactRecipientConfig struct {
+	Email    string            `yaml:"email"`
+	Name     string            `yaml:"name"`
+	Webhooks map[string]string `yaml:"webhooks"`
+}
+type HealthzConfig struct {
+	Root HealthzRootConfig `yaml:"root"`
+}
+type HealthzRootConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+type GeoIPConfig struct {
+	Enabled        bool                `yaml:"enabled"`
+	DenyCountries  []string            `yaml:"deny_countries"`
+	AllowCountries []string            `yaml:"allow_countries"`
+	Presets        map[string][]string `yaml:"presets"`
+}
+
+type SchedulerConfig struct {
+	Timezone      string                         `yaml:"timezone"`
+	CatchUpWindow string                         `yaml:"catch_up_window"`
+	Tasks         map[string]SchedulerTaskConfig `yaml:"tasks"`
+}
+
+type TorConfig struct {
+	Binary                    string `yaml:"binary"`
+	Expose                    bool   `yaml:"expose"`
+	UseNetwork                bool   `yaml:"use_network"`
+	MaxCircuits               int    `yaml:"max_circuits"`
+	StartupTimeout            int    `yaml:"startup_timeout"`
+	CircuitTimeout            int    `yaml:"circuit_timeout"`
+	BootstrapTimeout          int    `yaml:"bootstrap_timeout"`
+	SafeLogging               bool   `yaml:"safe_logging"`
+	MaxStreamsPerCircuit      int    `yaml:"max_streams_per_circuit"`
+	CloseCircuitOnStreamLimit bool   `yaml:"close_circuit_on_stream_limit"`
+	BandwidthRate             string `yaml:"bandwidth_rate"`
+	BandwidthBurst            string `yaml:"bandwidth_burst"`
+	MaxMonthlyBandwidth       string `yaml:"max_monthly_bandwidth"`
+	NumIntroPoints            int    `yaml:"num_intro_points"`
+	VirtualPort               int    `yaml:"virtual_port"`
+}
+
+type I2PConfig struct {
+	Enabled          bool   `yaml:"enabled"`
+	Expose           bool   `yaml:"expose"`
+	Binary           string `yaml:"binary"`
+	SAMAddress       string `yaml:"sam_address"`
+	VirtualPort      int    `yaml:"virtual_port"`
+	InboundLength    int    `yaml:"inbound_length"`
+	OutboundLength   int    `yaml:"outbound_length"`
+	InboundQuantity  int    `yaml:"inbound_quantity"`
+	OutboundQuantity int    `yaml:"outbound_quantity"`
+	SignatureType    int    `yaml:"signature_type"`
+	BootstrapTimeout int    `yaml:"bootstrap_timeout"`
+}
+
+type SchedulerTaskConfig struct {
+	Schedule    string `yaml:"schedule"`
+	Enabled     bool   `yaml:"enabled"`
+	RetryOnFail bool   `yaml:"retry_on_fail"`
+	RetryDelay  string `yaml:"retry_delay"`
+}
+
+// RateLimitBucketConfig controls one class of per-client sliding-window limits.
+type RateLimitBucketConfig struct {
+	Requests int `yaml:"requests"`
+	Window   int `yaml:"window"`
+}
+
+// RateLimitConfig defines independent limits and a shared per-client ceiling.
 type RateLimitConfig struct {
-	Enabled       bool `yaml:"enabled"`
-	Requests      int  `yaml:"requests"`
-	WindowSeconds int  `yaml:"window_seconds"`
+	Read         RateLimitBucketConfig `yaml:"read"`
+	Write        RateLimitBucketConfig `yaml:"write"`
+	Health       RateLimitBucketConfig `yaml:"health"`
+	Strict       RateLimitBucketConfig `yaml:"strict"`
+	AuthFailures RateLimitBucketConfig `yaml:"auth_failures"`
+	GlobalBurst  int                   `yaml:"global_burst"`
 }
 
 // LoggingConfig contains logging settings
 type LoggingConfig struct {
-	AccessFormat string `yaml:"access_format"`
-	Level        string `yaml:"level"`
+	Level        string          `yaml:"level"`
+	Defaults     LogPolicyConfig `yaml:"defaults"`
+	Access       LogKindConfig   `yaml:"access"`
+	Server       LogKindConfig   `yaml:"server"`
+	Error        LogKindConfig   `yaml:"error"`
+	Audit        LogKindConfig   `yaml:"audit"`
+	Security     LogKindConfig   `yaml:"security"`
+	Debug        LogKindConfig   `yaml:"debug"`
+	AccessFormat string          `yaml:"-"`
+}
+
+// LogPolicyConfig contains defaults inherited by each log kind.
+type LogPolicyConfig struct {
+	Custom string `yaml:"custom"`
+	Rotate string `yaml:"rotate"`
+	Keep   string `yaml:"keep"`
+}
+
+// LogKindConfig contains one log kind's format and rotation overrides.
+type LogKindConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Format   string `yaml:"format"`
+	Custom   string `yaml:"custom"`
+	Filename string `yaml:"filename"`
+	Rotate   string `yaml:"rotate"`
+	Keep     string `yaml:"keep"`
+	Compress bool   `yaml:"compress"`
 }
 
 // WebUIConfig contains web UI settings
@@ -65,6 +652,11 @@ type NotificationsConfig struct {
 	Announcements []string `yaml:"announcements"`
 }
 
+type WebNotificationsConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	Announcements []string `yaml:"announcements"`
+}
+
 // WebRobotsConfig contains robots.txt settings
 type WebRobotsConfig struct {
 	Allow []string `yaml:"allow"`
@@ -73,36 +665,116 @@ type WebRobotsConfig struct {
 
 // WebSecurityConfig contains security settings
 type WebSecurityConfig struct {
-	Admin string `yaml:"admin"`
-	CORS  string `yaml:"cors"`
+	Admin         string `yaml:"admin"`
+	CORS          string `yaml:"cors"`
+	ReportURL     string `yaml:"report_url"`
+	PublishPGPKey bool   `yaml:"publish_pgp_key"`
+	Expires       string `yaml:"expires"`
+	Policy        string `yaml:"policy"`
 }
 
 var (
-	current    *Config
-	mu         sync.RWMutex
-	configPath string
+	current              *Config
+	mu                   sync.RWMutex
+	configPath           string
+	generatedSecretsMu   sync.RWMutex
+	generatedSecretNames []string
+	generatedTokenValue  string
 )
+
+// GeneratedSecretKeys reports secret names generated during the most recent load.
+func GeneratedSecretKeys() []string {
+	generatedSecretsMu.RLock()
+	defer generatedSecretsMu.RUnlock()
+	return append([]string(nil), generatedSecretNames...)
+}
+
+// TakeGeneratedOperatorTokenDisclosure returns the one-time first-start token
+// value and clears it so it cannot be disclosed again by this process.
+func TakeGeneratedOperatorTokenDisclosure() string {
+	generatedSecretsMu.Lock()
+	defer generatedSecretsMu.Unlock()
+	token := generatedTokenValue
+	generatedTokenValue = ""
+	return token
+}
 
 // DefaultConfig returns the default configuration
 func DefaultConfig() *Config {
 	return &Config{
+		CLI: CLIConfig{BinaryDownload: CLIBinaryDownloadConfig{Dir: "{data_dir}/cli", RequireAuth: false}},
 		Server: ServerConfig{
-			Port:         "",
-			FQDN:         "",
-			Address:      "0.0.0.0",
-			Mode:         "production",
-			UpdateBranch: "stable",
+			Port:           "",
+			FQDN:           "",
+			Address:        "::",
+			PIDFile:        true,
+			Mode:           "production",
+			CSRF:           CSRFConfig{Enabled: true, Secure: "auto", ExemptPaths: []string{}},
+			Update:         UpdateConfig{Branch: "stable", AutoInstall: false, DeferDays: 0, CLIMinVersion: ""},
+			Tokens:         TokenPolicyConfig{MaxLinked: 25, CookieMaxAge: "1y", IdlePurgeDays: 0},
+			TrustedProxies: TrustedProxiesConfig{Additional: []string{}, ClientIPHeader: "auto"},
+			Backup:         BackupConfig{Retention: BackupRetentionConfig{MaxBackups: 1, MaxTotalSize: "10%"}},
+			Restore:        RestoreConfig{MaxArchiveSize: "1G", MaxExpandedSize: "4G", MaxFiles: 10000, MaxFileSize: "512M", MaxRatio: 100},
+			Privacy: PrivacyConfig{
+				Data: PrivacyDataConfig{
+					StoredOnServer: true,
+					Sharing:        []PrivacySharingConfig{{Condition: "email", When: "SMTP is configured for contact report delivery", Data: "Contact address and report content"}},
+				},
+				Retention: PrivacyRetentionConfig{Period: LocalizedTextConfig{Text: "Quote collections are embedded in the application. Browser preferences remain in the visitor's browser. Contact reports and operational logs follow the operator's retention policy."}},
+				Consent: PrivacyConsentConfig{
+					ShowUntilAcknowledged: true,
+					Message:               "Essential cookies keep Quotes working. With your consent, preference cookies remember this browser's display choices. Your data is stored on this server and is never sold.",
+					MessageIfSold:         "Essential cookies keep Quotes working. With your consent, preference cookies remember this browser's display choices. Data may be shared or sold as described in the Privacy Policy.",
+					Policy:                PrivacyPolicyConfig{Text: "Privacy Policy", URL: "/server/privacy", Version: "1"},
+					Buttons:               PrivacyButtonsConfig{Decline: "Decline", Accept: "Allow preferences"},
+					ShowPreferences:       true,
+					PreferencesText:       "Manage Preferences",
+				},
+				Cookies: PrivacyCookiesConfig{
+					Essential:   PrivacyCookieConfig{Enabled: true, Description: "Required for security and essential page behavior, including CSRF and consent state. Theme and language choices are optional preferences."},
+					Preferences: PrivacyCookieConfig{Enabled: true, Description: "Remember this browser's theme and language choices after you accept the preferences category."},
+					Analytics:   PrivacyAnalyticsCookieConfig{Enabled: true, Description: "No analytics cookies are set unless an analytics provider is configured and separately accepted.", DescriptionSuffixNotSold: "Analytics data is not sold.", DescriptionSuffixSold: "Analytics data may be shared or sold as described in this policy."},
+				},
+				ThirdParty: PrivacyThirdPartyConfig{Services: []PrivacyThirdPartyServiceConfig{}},
+			},
 			Metrics: MetricsConfig{
-				Enabled:       false,
-				Endpoint:      "/metrics",
-				IncludeSystem: true,
-				IncludeApp:    true,
+				Enabled: true, Root: MetricsRootConfig{Enabled: true},
+				IncludeSystem: true, IncludeRuntime: true,
+				Loki: MetricsLokiConfig{MaxEntries: 1000, MaxAge: "1h"},
 			},
+			Notifications: ServerNotificationsConfig{
+				WebUI: WebUINotificationsConfig{Position: "top-right", Duration: 3, WarningDuration: 5},
+				Email: EmailConfig{SMTP: SMTPConfig{Port: "587", TLS: "auto"}},
+			},
+			Pages: PagesConfig{Help: HelpPagesConfig{
+				Content: "# Using Quotes\n\nBrowse all collections at `/`, filter with `category` and `author`, open a quote ID, or request `/random`. The same read-only records are available through REST, GraphQL, MCP, and the `quotes` CLI.\n\n## REST examples\n\n- `GET /api/v1/quotes?category=programming` lists programming quotes.\n- `GET /api/v1/quotes/random?category=dadjokes` selects a random dad joke.\n- `GET /api/v1/quotes/1` retrieves one quote by ID.\n- `GET /api/v1/categories` lists collection counts.\n\n## GraphQL\n\nSend a read-only query to `POST /api/v1/server/graphql`, for example `{ randomQuote { id quote author category } }`.\n\n## FAQ\n\n- **Can I submit a quote?** No. Collections are distributed with application releases.\n- **Do reads require an account?** No. The public quote API is read-only and has no user accounts.\n- **Where are the API schemas?** See the [OpenAPI reference](/server/docs/swagger) and [GraphQL explorer](/server/docs/graphql).",
+				MCP:     "Quotes exposes `quotes_list`, `quotes_random`, `quote_get`, and `categories_list` as read-only MCP tools for the five public collections. Ask for a quote by category or author, request a random quote, or look up a quote ID. List results are paginated; use a separate linked token for each client. The MCP endpoint exposes no resources or prompts.",
+			}},
+			GeoIP:     GeoIPConfig{Enabled: true, DenyCountries: []string{}, AllowCountries: []string{}, Presets: map[string][]string{}},
+			Tor:       TorConfig{Expose: false, UseNetwork: false, MaxCircuits: 32, StartupTimeout: 60, CircuitTimeout: 60, BootstrapTimeout: 180, SafeLogging: true, MaxStreamsPerCircuit: 100, CloseCircuitOnStreamLimit: true, BandwidthRate: "1 MB", BandwidthBurst: "2 MB", MaxMonthlyBandwidth: "100 GB", NumIntroPoints: 3, VirtualPort: 80},
+			I2P:       I2PConfig{Enabled: paths.IsRunningInContainer(), Expose: false, SAMAddress: "127.0.0.1:7656", VirtualPort: 80, InboundLength: 3, OutboundLength: 3, InboundQuantity: 5, OutboundQuantity: 5, SignatureType: 7, BootstrapTimeout: 300},
+			Scheduler: defaultSchedulerConfig(),
 			Logging: LoggingConfig{
-				AccessFormat: "apache",
-				Level:        "info",
+				Level:    "",
+				Defaults: LogPolicyConfig{Custom: "", Rotate: "weekly,50MB", Keep: "none"},
+				Access:   LogKindConfig{Enabled: true, Format: "apache", Rotate: "monthly"},
+				Server:   LogKindConfig{Enabled: true, Format: "text"},
+				Error:    LogKindConfig{Enabled: true, Format: "text"},
+				Audit:    LogKindConfig{Enabled: true, Format: "json", Rotate: "daily"},
+				Security: LogKindConfig{Enabled: true, Format: "fail2ban"},
+				Debug:    LogKindConfig{Enabled: false, Format: "text"},
 			},
-			RateLimit: RateLimitConfig{Enabled: true, Requests: 120, WindowSeconds: 60},
+			RateLimit: RateLimitConfig{
+				Read:         RateLimitBucketConfig{Requests: 120, Window: 60},
+				Write:        RateLimitBucketConfig{Requests: 10, Window: 60},
+				Health:       RateLimitBucketConfig{Requests: 120, Window: 60},
+				Strict:       RateLimitBucketConfig{Requests: 10, Window: 900},
+				AuthFailures: RateLimitBucketConfig{Requests: 5, Window: 900},
+				GlobalBurst:  240,
+			},
+			I18N:     defaultI18NConfig(),
+			Database: DatabaseConfig{Driver: "sqlite", URL: filepath.Join(paths.GetDirectories().Database, "server.db")},
+			Cache:    CacheConfig{Type: "memory", Host: "localhost", Port: 6379, TLSSkipVerify: true, PoolSize: 10, MinIdle: 2, Timeout: "5s", Prefix: "quotes:", TTL: "1h"},
 		},
 		WebUI: WebUIConfig{
 			Theme:   "dark",
@@ -115,11 +787,125 @@ func DefaultConfig() *Config {
 		},
 		WebRobots: WebRobotsConfig{
 			Allow: []string{"/", "/api"},
-			Deny:  []string{"/debug"},
+			Deny:  []string{},
+		},
+		Web: WebConfig{
+			LLMS:     LLMSConfig{IncludeEndpoints: true, IncludeSchemas: false, CustomSections: []LLMSCustomSection{}},
+			Security: WebSecurityConfig{ReportURL: "https://github.com/apimgr/quotes/security/advisories/new", PublishPGPKey: false},
+			Sitemap:  SitemapConfig{MaxURLs: 50000, IncludeImages: false},
+			CSP:      CSPConfig{Enabled: true, ReportsEnabled: true, ReportsSampleRate: 1},
+			Reports:  ReportsConfig{RateLimitPerMinute: 60, RateLimitPerIPBurst: 10},
+			Headers: SecurityHeadersConfig{
+				COOP: "unsafe-none", COEP: "unsafe-none", CORP: "cross-origin",
+				OriginAgentCluster: true, CrossDomainPolicies: "none", HonorSecGPC: true,
+				SecFetchValidation: true, ServerTimingInDebugOnly: true,
+				ClearSiteData: ClearSiteDataConfig{OnTokenRevocation: true, OnConsentWithdrawal: true},
+				NEL:           NELConfig{Enabled: true, MaxAgeSeconds: 2592000, IncludeSubdomains: true, SampleRate: 1},
+			},
+			HSTS: HSTSConfig{Enabled: true, MaxAgeSeconds: 63072000, IncludeSubdomains: true, Preload: true},
 		},
 		WebSecurity: WebSecurityConfig{
 			Admin: "",
 			CORS:  "*",
+		},
+	}
+}
+
+func defaultI18NConfig() I18NConfig {
+	languages := i18n.Languages()
+	available := make([]string, 0, len(languages))
+	for _, language := range languages {
+		available = append(available, language.Code)
+	}
+	return I18NConfig{DefaultLanguage: "en", AvailableLanguages: available}
+}
+
+func validateI18NConfig(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	defaults := defaultI18NConfig()
+	values := cfg.Server.I18N.AvailableLanguages
+	seen := make(map[string]struct{}, len(values))
+	valid := len(values) >= 6
+	canonical := make([]string, 0, len(values))
+	for _, value := range values {
+		code := i18n.Normalize(strings.TrimSpace(value))
+		if code == "" {
+			valid = false
+			break
+		}
+		if _, duplicate := seen[code]; duplicate {
+			valid = false
+			break
+		}
+		seen[code] = struct{}{}
+		canonical = append(canonical, code)
+	}
+	for _, required := range []string{"en", "es", "fr", "de", "it", "ar"} {
+		if _, ok := seen[required]; !ok {
+			valid = false
+		}
+	}
+	if !valid {
+		log.Printf("WARN invalid server.i18n.available_languages; using embedded locale defaults")
+		cfg.Server.I18N.AvailableLanguages = defaults.AvailableLanguages
+	} else {
+		cfg.Server.I18N.AvailableLanguages = canonical
+	}
+	defaultLanguage := i18n.Normalize(strings.TrimSpace(cfg.Server.I18N.DefaultLanguage))
+	if defaultLanguage == "" || !languageIncluded(cfg.Server.I18N.AvailableLanguages, defaultLanguage) {
+		log.Printf("WARN invalid server.i18n.default_language; using en")
+		defaultLanguage = defaults.DefaultLanguage
+	}
+	cfg.Server.I18N.DefaultLanguage = defaultLanguage
+}
+
+func languageIncluded(languages []string, target string) bool {
+	for _, language := range languages {
+		if language == target {
+			return true
+		}
+	}
+	return false
+}
+
+// AvailableLanguages returns the configured server locale codes.
+func AvailableLanguages() []string {
+	return append([]string(nil), Get().Server.I18N.AvailableLanguages...)
+}
+
+// LanguageEnabled reports whether a locale may be selected for a server request.
+func LanguageEnabled(code string) bool {
+	return languageIncluded(Get().Server.I18N.AvailableLanguages, i18n.Normalize(code))
+}
+
+// ResolveLanguage applies the configured language allowlist and default.
+func ResolveLanguage(query, cookie, acceptLanguage string) string {
+	settings := Get().Server.I18N
+	return i18n.ResolveAvailable(query, cookie, acceptLanguage, settings.DefaultLanguage, settings.AvailableLanguages)
+}
+
+func defaultSchedulerConfig() SchedulerConfig {
+	return SchedulerConfig{
+		Timezone:      "America/New_York",
+		CatchUpWindow: "1h",
+		Tasks: map[string]SchedulerTaskConfig{
+			"ssl_renewal":      {Schedule: "0 3 * * *", Enabled: true},
+			"geoip_update":     {Schedule: "0 3 * * 0", Enabled: true},
+			"blocklist_update": {Schedule: "0 4 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
+			"security_cleanup": {Schedule: "30 3 * * *", Enabled: true},
+			"keyserver_retry":  {Schedule: "@every 15m", Enabled: true},
+			"cve_update":       {Schedule: "0 5 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
+			"update_check":     {Schedule: "0 6 * * *", Enabled: true},
+			"token_cleanup":    {Schedule: "@every 15m", Enabled: true},
+			"log_rotation":     {Schedule: "0 0 * * *", Enabled: true},
+			"backup_daily":     {Schedule: "0 2 * * *", Enabled: true},
+			"backup_hourly":    {Schedule: "@hourly", Enabled: false},
+			"disk_check":       {Schedule: "@every 5m", Enabled: true},
+			"healthcheck_self": {Schedule: "@every 5m", Enabled: true},
+			"tor_health":       {Schedule: "@every 10m", Enabled: true},
+			"i2p_health":       {Schedule: "@every 10m", Enabled: true},
 		},
 	}
 }
@@ -149,19 +935,53 @@ func migrateYamlToYml(path string) {
 func Load(path string) (*Config, error) {
 	mu.Lock()
 	defer mu.Unlock()
+	previousPath, previousConfig := configPath, current
 
 	// Migrate old .yaml to .yml if needed
 	migrateYamlToYml(path)
 
 	configPath = path
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	configInfo, statErr := os.Lstat(path)
+	if os.IsNotExist(statErr) {
 		cfg := DefaultConfig()
 		if err := saveConfig(cfg, path); err != nil {
 			return nil, fmt.Errorf("failed to create default config: %w", err)
 		}
+		loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
+		if err := migrateAreaConfig(path); err != nil {
+			log.Printf("WARN automatic configuration area migration skipped: %v", err)
+		} else {
+			cfg = reloadConfigLayers(path, cfg)
+		}
+		if err := loadSecretsWithFallback(cfg, filepath.Join(filepath.Dir(path), "secrets.yml"), func() *Config {
+			if previousPath == path {
+				return previousConfig
+			}
+			return nil
+		}()); err != nil {
+			return nil, err
+		}
+		if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
+			return nil, err
+		}
+		cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
+		validateTrackingConfig(cfg)
+		validateI18NConfig(cfg)
 		current = cfg
 		return cfg, nil
+	}
+	if statErr != nil {
+		return nil, fmt.Errorf("inspect config file: %w", statErr)
+	}
+	if configInfo.Mode()&os.ModeSymlink != 0 {
+		log.Printf("WARN configuration file %s is a symlink; its target permissions were not changed", path)
+	} else if !configInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("configuration path is not a regular file")
+	} else if configInfo.Mode().Perm() != 0600 {
+		if err := os.Chmod(path, 0600); err != nil {
+			return nil, fmt.Errorf("secure configuration file: %w", err)
+		}
 	}
 
 	data, err := os.ReadFile(path)
@@ -170,20 +990,670 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := DefaultConfig()
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	if err := decodeConfigYAML(path, data, cfg); err != nil {
+		log.Printf("WARN invalid configuration file %s ignored: %v", path, err)
+		if previousPath == path && previousConfig != nil {
+			lastGood := *previousConfig
+			cfg = &lastGood
+		} else {
+			cfg = DefaultConfig()
+		}
 	}
+	loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
+	if err := migrateAreaConfig(path); err != nil {
+		log.Printf("WARN automatic configuration area migration skipped: %v", err)
+	} else {
+		cfg = reloadConfigLayers(path, cfg)
+	}
+	if err := loadSecretsWithFallback(cfg, filepath.Join(filepath.Dir(path), "secrets.yml"), func() *Config {
+		if previousPath == path {
+			return previousConfig
+		}
+		return nil
+	}()); err != nil {
+		return nil, err
+	}
+	if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
+		return nil, err
+	}
+	cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
+	validateTrackingConfig(cfg)
+	validateI18NConfig(cfg)
 
 	current = cfg
 	return cfg, nil
 }
 
+func validateRateLimitConfig(limits RateLimitConfig) error {
+	for _, item := range []struct {
+		name   string
+		window int
+	}{
+		{name: "read", window: limits.Read.Window},
+		{name: "write", window: limits.Write.Window},
+		{name: "health", window: limits.Health.Window},
+		{name: "strict", window: limits.Strict.Window},
+		{name: "auth_failures", window: limits.AuthFailures.Window},
+	} {
+		if item.window < 1 || item.window > 86400 {
+			return fmt.Errorf("server.rate_limit.%s.window must be an integer from 1 through 86400 seconds", item.name)
+		}
+	}
+	return nil
+}
+
+func reloadConfigLayers(path string, fallback *Config) *Config {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("WARN cannot reload migrated configuration %s: %v", path, err)
+		return fallback
+	}
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML(path, data, cfg); err != nil {
+		log.Printf("WARN cannot parse migrated configuration %s: %v", path, err)
+		return fallback
+	}
+	loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
+	return cfg
+}
+
+func loadDropIns(cfg *Config, directory string) {
+	info, err := os.Lstat(directory)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		log.Printf("WARN configuration drop-in directory is unavailable: %s", directory)
+		return
+	}
+	if err := os.Chmod(directory, 0700); err != nil {
+		log.Printf("WARN cannot secure configuration drop-in directory %s: %v", directory, err)
+		return
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		log.Printf("WARN cannot read configuration drop-in directory %s: %v", directory, err)
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		name := entry.Name()
+		extension := strings.ToLower(filepath.Ext(name))
+		if strings.HasPrefix(name, ".") || (extension != ".yml" && extension != ".yaml") {
+			continue
+		}
+		path := filepath.Join(directory, name)
+		resolved, resolveErr := filepath.EvalSymlinks(path)
+		if resolveErr != nil {
+			log.Printf("WARN cannot resolve configuration drop-in %s: %v", name, resolveErr)
+			continue
+		}
+		relative, relErr := filepath.Rel(directory, resolved)
+		if relErr != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			log.Printf("WARN configuration drop-in escapes yaml.d and was ignored: %s", name)
+			continue
+		}
+		fileInfo, statErr := os.Stat(resolved)
+		if statErr != nil || !fileInfo.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Chmod(resolved, 0600); err != nil {
+			log.Printf("WARN cannot secure configuration drop-in %s: %v", name, err)
+			continue
+		}
+		content, readErr := os.ReadFile(resolved)
+		if readErr != nil {
+			log.Printf("WARN cannot read configuration drop-in %s: %v", name, readErr)
+			continue
+		}
+		current, marshalErr := yaml.Marshal(cfg)
+		if marshalErr != nil {
+			log.Printf("WARN cannot snapshot configuration before drop-in %s: %v", name, marshalErr)
+			continue
+		}
+		candidate := DefaultConfig()
+		if err := yaml.Unmarshal(current, candidate); err != nil {
+			log.Printf("WARN cannot copy configuration before drop-in %s: %v", name, err)
+			continue
+		}
+		candidate.Server.I18N.DefaultLanguageConfigured = cfg.Server.I18N.DefaultLanguageConfigured
+		if err := decodeConfigYAML(path, content, candidate); err != nil {
+			log.Printf("WARN invalid configuration drop-in %s: %v", name, err)
+			continue
+		}
+		*cfg = *candidate
+		log.Printf("loaded configuration drop-in %s", name)
+	}
+}
+
+type secretsFile struct {
+	Server struct {
+		Token   string `yaml:"token"`
+		Metrics struct {
+			Auth struct {
+				Tokens map[string]string `yaml:"tokens"`
+			} `yaml:"auth"`
+		} `yaml:"metrics"`
+		Notifications struct {
+			Email struct {
+				SMTP struct {
+					Password string `yaml:"password"`
+				} `yaml:"smtp"`
+			} `yaml:"email"`
+		} `yaml:"notifications"`
+		Backup struct {
+			EncryptionPassword string `yaml:"encryption_password"`
+		} `yaml:"backup"`
+		Database struct {
+			Token string `yaml:"token"`
+			URL   string `yaml:"url"`
+		} `yaml:"database"`
+		Cache struct {
+			Password string `yaml:"password"`
+			URL      string `yaml:"url"`
+		} `yaml:"cache"`
+		Security struct {
+			EncryptionKey                 string `yaml:"encryption_key"`
+			EncryptionKeyVersion          int    `yaml:"encryption_key_version"`
+			InstallationSecret            string `yaml:"installation_secret"`
+			InstallationSecretPrevious    string `yaml:"installation_secret_previous"`
+			InstallationSecretPreviousExp string `yaml:"installation_secret_previous_expires"`
+			EncryptionKeyPrevious         string `yaml:"encryption_key_previous"`
+			EncryptionKeyPreviousExp      string `yaml:"encryption_key_previous_expires"`
+		} `yaml:"security"`
+		Pages struct {
+			Contact struct {
+				CaptchaSecretKey string `yaml:"captcha_secret_key"`
+			} `yaml:"contact"`
+		} `yaml:"pages"`
+		SSL struct {
+			LetsEncrypt struct {
+				DNSCredentials string `yaml:"dns_credentials"`
+			} `yaml:"letsencrypt"`
+		} `yaml:"ssl"`
+		Contact map[string]struct {
+			Webhooks map[string]string `yaml:"webhooks"`
+		} `yaml:"contact"`
+	} `yaml:"server"`
+	Data struct {
+		CVE struct {
+			APIKey string `yaml:"api_key"`
+		} `yaml:"cve"`
+	} `yaml:"data"`
+}
+
+// LegacyDatabaseSecrets returns legacy rotation values that must be imported
+// into app_secrets before the migration removes them from secrets.yml.
+func LegacyDatabaseSecrets(path string) (map[string]string, error) {
+	document, err := readYAMLMapIfExists(path)
+	if err != nil {
+		return nil, err
+	}
+	paths := map[string][]string{
+		"installation_secret":                {"server", "security", "installation_secret"},
+		"installation_secret_previous":       {"server", "security", "installation_secret_previous"},
+		"installation_secret_previous_until": {"server", "security", "installation_secret_previous_expires"},
+		"encryption_key_previous":            {"server", "security", "encryption_key_previous"},
+		"encryption_key_previous_until":      {"server", "security", "encryption_key_previous_expires"},
+	}
+	values := make(map[string]string)
+	for name, keyPath := range paths {
+		value, exists := getYAMLPath(document, keyPath)
+		if !exists || value == nil {
+			continue
+		}
+		text := strings.TrimSpace(fmt.Sprint(value))
+		if text != "" && text != "<nil>" {
+			values[name] = text
+		}
+	}
+	return values, nil
+}
+
+// RemoveLegacyDatabaseSecrets removes only the legacy values after a
+// successful database import.
+func RemoveLegacyDatabaseSecrets(path string) error {
+	document, err := readYAMLMapIfExists(path)
+	if err != nil {
+		return err
+	}
+	paths := [][]string{
+		{"server", "security", "installation_secret"},
+		{"server", "security", "installation_secret_previous"},
+		{"server", "security", "installation_secret_previous_expires"},
+		{"server", "security", "encryption_key_previous"},
+		{"server", "security", "encryption_key_previous_expires"},
+	}
+	changed := false
+	for _, keyPath := range paths {
+		if _, exists := removeYAMLPath(document, keyPath); exists {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return writeMergedSecrets(path, document)
+}
+
+func loadSecrets(cfg *Config, path string) error {
+	return loadSecretsWithFallback(cfg, path, nil)
+}
+
+func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
+	generatedSecretsMu.Lock()
+	generatedSecretNames = nil
+	generatedTokenValue = ""
+	generatedSecretsMu.Unlock()
+	generated := make([]string, 0, 4)
+	document := make(map[string]interface{})
+	content, readErr := os.ReadFile(path)
+	malformed := false
+	if readErr == nil {
+		if err := yaml.Unmarshal(content, &document); err != nil {
+			log.Printf("WARN invalid secrets file %s ignored; retaining last good secret values", path)
+			document = make(map[string]interface{})
+			malformed = true
+		}
+	} else if !os.IsNotExist(readErr) {
+		return fmt.Errorf("read secrets file: %w", readErr)
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("secrets file is not a regular file")
+		}
+		if info.Mode().Perm() != 0600 {
+			if err := os.Chmod(path, 0600); err != nil {
+				return fmt.Errorf("secure secrets file: %w", err)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect secrets file: %w", err)
+	}
+	if malformed && lastGood != nil {
+		seedSecretsFromConfig(document, lastGood)
+	}
+	seedSecretsFromConfig(document, cfg)
+	generatedToken := false
+	changed := false
+	var err error
+	token := strings.TrimSpace(fmt.Sprint(getYAMLPathValue(document, []string{"server", "token"})))
+	if token == "" || token == "<nil>" {
+		token, err = randomOperatorToken()
+		if err != nil {
+			return fmt.Errorf("generate operator token: %w", err)
+		}
+		setYAMLPathOverride(document, []string{"server", "token"}, token)
+		generatedToken = true
+		changed = true
+		generated = append(generated, "server.token")
+	}
+	keyText := strings.TrimSpace(fmt.Sprint(getYAMLPathValue(document, []string{"server", "security", "encryption_key"})))
+	if keyText == "" || keyText == "<nil>" {
+		keyBytes := make([]byte, 32)
+		if _, err := rand.Read(keyBytes); err != nil {
+			return fmt.Errorf("generate encryption key: %w", err)
+		}
+		keyText = base64.StdEncoding.EncodeToString(keyBytes)
+		setYAMLPathOverride(document, []string{"server", "security", "encryption_key"}, keyText)
+		setYAMLPathOverride(document, []string{"server", "security", "encryption_key_version"}, 1)
+		changed = true
+		generated = append(generated, "server.security.encryption_key")
+	} else if version, exists := getYAMLPath(document, []string{"server", "security", "encryption_key_version"}); !exists || fmt.Sprint(version) == "0" {
+		setYAMLPathOverride(document, []string{"server", "security", "encryption_key_version"}, 1)
+		changed = true
+	}
+	webhooksBefore := generatedWebhookSecretNames(document)
+	webhookSecretsChanged, err := ensureWebhookSecrets(document)
+	if err != nil {
+		return err
+	}
+	changed = changed || webhookSecretsChanged
+	if webhookSecretsChanged {
+		generated = append(generated, differenceStrings(generatedWebhookSecretNames(document), webhooksBefore)...)
+	}
+	if changed && (!malformed || lastGood == nil) {
+		if err := writeMergedSecrets(path, document); err != nil {
+			return fmt.Errorf("write generated secrets: %w", err)
+		}
+	}
+	secrets := secretsFile{}
+	fallback := make(map[string]interface{})
+	if lastGood != nil {
+		seedSecretsFromConfig(fallback, lastGood)
+	}
+	seedSecretsFromConfig(fallback, cfg)
+	fallbackBytes, marshalErr := yaml.Marshal(fallback)
+	if marshalErr != nil {
+		return fmt.Errorf("encode default secrets: %w", marshalErr)
+	}
+	if err := yaml.Unmarshal(fallbackBytes, &secrets); err != nil {
+		return fmt.Errorf("decode default secrets: %w", err)
+	}
+	if !malformed {
+		encoded, marshalErr := yaml.Marshal(document)
+		if marshalErr != nil {
+			return fmt.Errorf("encode merged secrets: %w", marshalErr)
+		}
+		if err := decodeConfigYAML(path, encoded, &secrets); err != nil {
+			log.Printf("WARN invalid secrets file %s ignored; retaining last good secret values", path)
+			malformed = true
+		}
+	}
+	if secrets.Server.Token == "" && generatedToken {
+		secrets.Server.Token = token
+	}
+	if secrets.Server.Security.EncryptionKey == "" {
+		secrets.Server.Security.EncryptionKey = keyText
+	}
+	key, err := base64.StdEncoding.DecodeString(secrets.Server.Security.EncryptionKey)
+	if err != nil || len(key) != 32 {
+		log.Printf("WARN invalid secrets value %s: server.security.encryption_key; using a generated key", path)
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return fmt.Errorf("generate encryption key: %w", err)
+		}
+		secrets.Server.Security.EncryptionKey = base64.StdEncoding.EncodeToString(key)
+		secrets.Server.Security.EncryptionKeyVersion = 1
+		changed = true
+		generated = append(generated, "server.security.encryption_key")
+	}
+	if secrets.Server.Token == "" {
+		log.Printf("WARN invalid secrets value %s: server.token; generating a replacement", path)
+		secrets.Server.Token, err = randomOperatorToken()
+		if err != nil {
+			return fmt.Errorf("generate operator token: %w", err)
+		}
+		setYAMLPathOverride(document, []string{"server", "token"}, secrets.Server.Token)
+		generatedToken = true
+		changed = true
+		generated = append(generated, "server.token")
+	}
+	if err != nil || len(key) != 32 {
+		setYAMLPathOverride(document, []string{"server", "security", "encryption_key"}, secrets.Server.Security.EncryptionKey)
+		setYAMLPathOverride(document, []string{"server", "security", "encryption_key_version"}, 1)
+	}
+	if changed && (!malformed || lastGood == nil) {
+		if err := writeMergedSecrets(path, document); err != nil {
+			return fmt.Errorf("write normalized secrets: %w", err)
+		}
+	}
+	generatedSecretsMu.Lock()
+	generatedSecretNames = uniqueStrings(generated)
+	if generatedToken {
+		generatedTokenValue = secrets.Server.Token
+	}
+	generatedSecretsMu.Unlock()
+	{
+		cfg.Server.Token = secrets.Server.Token
+		cfg.Server.EncryptionKey = key
+		cfg.Server.Security.EncryptionKey = secrets.Server.Security.EncryptionKey
+		cfg.Server.Security.EncryptionKeyVersion = secrets.Server.Security.EncryptionKeyVersion
+		if cfg.Server.Security.EncryptionKeyVersion == 0 {
+			cfg.Server.Security.EncryptionKeyVersion = 1
+		}
+		cfg.Server.Pages.Contact.CaptchaSecretKey = secrets.Server.Pages.Contact.CaptchaSecretKey
+		cfg.Server.SSL.LetsEncrypt.DNSCredentials = secrets.Server.SSL.LetsEncrypt.DNSCredentials
+		cfg.Data.CVE.APIKey = secrets.Data.CVE.APIKey
+		for role, values := range secrets.Server.Contact {
+			if recipient, ok := contactRecipient(&cfg.Server.Contact, role); ok {
+				recipient.Webhooks = values.Webhooks
+			}
+		}
+		cfg.Server.Metrics.Auth.Tokens = secrets.Server.Metrics.Auth.Tokens
+		cfg.Server.Notifications.Email.SMTP.Password = secrets.Server.Notifications.Email.SMTP.Password
+		cfg.Server.Database.Token = secrets.Server.Database.Token
+		cfg.Server.Cache.Password = secrets.Server.Cache.Password
+		if secrets.Server.Database.URL != "" {
+			cfg.Server.Database.URL = secrets.Server.Database.URL
+		}
+		if secrets.Server.Cache.URL != "" {
+			cfg.Server.Cache.URL = secrets.Server.Cache.URL
+		}
+		if secrets.Server.Backup.EncryptionPassword != "" {
+			cfg.Server.Backup.EncryptionPassword = secrets.Server.Backup.EncryptionPassword
+		}
+		return nil
+	}
+}
+
+func ensureWebhookSecrets(document map[string]interface{}) (bool, error) {
+	contact, ok := asYAMLMap(getYAMLPathValue(document, []string{"server", "contact"}))
+	if !ok {
+		return false, nil
+	}
+	changed := false
+	for _, roleValue := range contact {
+		role, ok := asYAMLMap(roleValue)
+		if !ok {
+			continue
+		}
+		webhooks, ok := asYAMLMap(role["webhooks"])
+		if !ok {
+			continue
+		}
+		for transport, value := range webhooks {
+			url, ok := value.(string)
+			if !ok || strings.TrimSpace(url) == "" || strings.HasSuffix(transport, "_secret") {
+				continue
+			}
+			secretKey := transport + "_secret"
+			if secret, exists := webhooks[secretKey]; exists && strings.TrimSpace(fmt.Sprint(secret)) != "" {
+				continue
+			}
+			secret := make([]byte, 32)
+			if _, err := rand.Read(secret); err != nil {
+				return false, fmt.Errorf("generate webhook secret: %w", err)
+			}
+			webhooks[secretKey] = base64.RawURLEncoding.EncodeToString(secret)
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func differenceStrings(values, existing []string) []string {
+	known := make(map[string]struct{}, len(existing))
+	for _, value := range existing {
+		known[value] = struct{}{}
+	}
+	var result []string
+	for _, value := range values {
+		if _, exists := known[value]; !exists {
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
+func generatedWebhookSecretNames(document map[string]interface{}) []string {
+	contact, ok := asYAMLMap(getYAMLPathValue(document, []string{"server", "contact"}))
+	if !ok {
+		return nil
+	}
+	var names []string
+	for roleName, roleValue := range contact {
+		role, ok := asYAMLMap(roleValue)
+		if !ok {
+			continue
+		}
+		webhooks, ok := asYAMLMap(role["webhooks"])
+		if !ok {
+			continue
+		}
+		for name, value := range webhooks {
+			if strings.HasSuffix(name, "_secret") && strings.TrimSpace(fmt.Sprint(value)) != "" {
+				names = append(names, "server.contact."+roleName+".webhooks."+name)
+			}
+		}
+	}
+	return uniqueStrings(names)
+}
+
+func seedSecretsFromConfig(document map[string]interface{}, cfg *Config) {
+	for _, item := range []struct {
+		path  []string
+		value interface{}
+	}{
+		{[]string{"server", "token"}, cfg.Server.Token},
+		{[]string{"server", "security", "encryption_key"}, cfg.Server.Security.EncryptionKey},
+		{[]string{"server", "security", "encryption_key_version"}, cfg.Server.Security.EncryptionKeyVersion},
+		{[]string{"server", "notifications", "email", "smtp", "password"}, cfg.Server.Notifications.Email.SMTP.Password},
+		{[]string{"server", "database", "token"}, cfg.Server.Database.Token},
+		{[]string{"server", "cache", "password"}, cfg.Server.Cache.Password},
+		{[]string{"server", "pages", "contact", "captcha_secret_key"}, cfg.Server.Pages.Contact.CaptchaSecretKey},
+		{[]string{"server", "ssl", "letsencrypt", "dns_credentials"}, cfg.Server.SSL.LetsEncrypt.DNSCredentials},
+		{[]string{"data", "cve", "api_key"}, cfg.Data.CVE.APIKey},
+		{[]string{"server", "backup", "encryption_password"}, cfg.Server.Backup.EncryptionPassword},
+	} {
+		setYAMLPathIfMissing(document, item.path, item.value)
+	}
+	if isCredentialURL(cfg.Server.Database.URL) {
+		setYAMLPathIfMissing(document, []string{"server", "database", "url"}, cfg.Server.Database.URL)
+	}
+	if isCredentialURL(cfg.Server.Cache.URL) {
+		setYAMLPathIfMissing(document, []string{"server", "cache", "url"}, cfg.Server.Cache.URL)
+	}
+	for name, token := range cfg.Server.Metrics.Auth.Tokens {
+		setYAMLPathIfMissing(document, []string{"server", "metrics", "auth", "tokens", name}, token)
+	}
+	for _, role := range []struct {
+		name      string
+		recipient *ContactRecipientConfig
+	}{
+		{"admin", &cfg.Server.Contact.Admin}, {"security", &cfg.Server.Contact.Security},
+		{"abuse", &cfg.Server.Contact.Abuse}, {"general", &cfg.Server.Contact.General},
+		{"dpo", &cfg.Server.Contact.DPO},
+	} {
+		for transport, value := range role.recipient.Webhooks {
+			setYAMLPathIfMissing(document, []string{"server", "contact", role.name, "webhooks", transport}, value)
+		}
+	}
+}
+
+func setYAMLPathIfMissing(document map[string]interface{}, path []string, value interface{}) {
+	if value == nil || strings.TrimSpace(fmt.Sprint(value)) == "" || fmt.Sprint(value) == "<nil>" {
+		return
+	}
+	if existing, exists := getYAMLPath(document, path); exists && strings.TrimSpace(fmt.Sprint(existing)) != "" && fmt.Sprint(existing) != "<nil>" {
+		return
+	}
+	setYAMLPathOverride(document, path, value)
+}
+
+func contactRecipient(contact *ContactConfig, role string) (*ContactRecipientConfig, bool) {
+	switch role {
+	case "admin":
+		return &contact.Admin, true
+	case "security":
+		return &contact.Security, true
+	case "abuse":
+		return &contact.Abuse, true
+	case "general":
+		return &contact.General, true
+	case "dpo":
+		return &contact.DPO, true
+	default:
+		return nil, false
+	}
+}
+
+// SaveMetricsTokens persists metrics service credentials in the private secrets file.
+func SaveMetricsTokens(path string, tokens map[string]string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read secrets file: %w", err)
+	}
+	var document map[string]interface{}
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return fmt.Errorf("parse secrets file: %w", err)
+	}
+	server, _ := document["server"].(map[string]interface{})
+	if server == nil {
+		server = map[string]interface{}{}
+		document["server"] = server
+	}
+	metrics, _ := server["metrics"].(map[string]interface{})
+	if metrics == nil {
+		metrics = map[string]interface{}{}
+		server["metrics"] = metrics
+	}
+	auth, _ := metrics["auth"].(map[string]interface{})
+	if auth == nil {
+		auth = map[string]interface{}{}
+		metrics["auth"] = auth
+	}
+	auth["tokens"] = tokens
+	encoded, err := yaml.Marshal(document)
+	if err != nil {
+		return fmt.Errorf("encode secrets file: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".secrets-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary secrets file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func randomOperatorToken() (string, error) {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	result := make([]byte, 32)
+	buffer := make([]byte, 64)
+	for offset := 0; offset < len(result); {
+		if _, err := rand.Read(buffer); err != nil {
+			return "", err
+		}
+		for _, candidate := range buffer {
+			if candidate >= 248 {
+				continue
+			}
+			result[offset] = alphabet[int(candidate)%len(alphabet)]
+			offset++
+			if offset == len(result) {
+				break
+			}
+		}
+	}
+	return "adm_" + string(result), nil
+}
+
 // Get returns the current configuration
 func Get() *Config {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
 	if current == nil {
-		return DefaultConfig()
+		current = DefaultConfig()
 	}
 	return current
 }
@@ -198,6 +1668,192 @@ func Save() error {
 	return saveConfig(current, configPath)
 }
 
+// SetMode validates and atomically persists the configured application mode.
+func SetMode(path, value string) error {
+	if value != "production" && value != "development" && value != "debug" {
+		return fmt.Errorf("invalid application mode %q", value)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		return err
+	}
+	cfg.Server.Mode = value
+	return Save()
+}
+
+// SetUpdateBranch validates and atomically persists the configured release channel.
+func SetUpdateBranch(path, value string) error {
+	switch value {
+	case "daily", "rolling", "dev", "development":
+		value = "devel"
+	case "stable", "beta", "devel":
+	default:
+		return fmt.Errorf("invalid update branch %q; choose stable, beta, or devel", value)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		return err
+	}
+	cfg.Server.Update.Branch = value
+	return saveAreaValue(path, "maintenance.yml", []string{"server", "update", "branch"}, value)
+}
+
+func saveAreaValue(configPath, filename string, keyPath []string, value interface{}) error {
+	directory := filepath.Join(filepath.Dir(configPath), "yaml.d")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return fmt.Errorf("create configuration area directory: %w", err)
+	}
+	if err := os.Chmod(directory, 0700); err != nil {
+		return fmt.Errorf("secure configuration area directory: %w", err)
+	}
+	path := filepath.Join(directory, filename)
+	document, err := readYAMLMapIfExists(path)
+	if err != nil {
+		return fmt.Errorf("read configuration area %s: %w", filename, err)
+	}
+	setYAMLPathOverride(document, keyPath, value)
+	encoded, err := yaml.Marshal(document)
+	if err != nil {
+		return fmt.Errorf("encode configuration area %s: %w", filename, err)
+	}
+	return atomicWriteConfig(path, encoded, 0600)
+}
+
+// Reset restores the server settings to project defaults while preserving secrets.yml.
+func Reset(path string) error {
+	cfg := DefaultConfig()
+	return saveConfig(cfg, path)
+}
+
+// SeedFirstRun writes first-run environment values before the initial config load.
+// Call it only when serverPath does not exist; the variables are intentionally
+// ignored on subsequent starts.
+func SeedFirstRun(serverPath string) error {
+	if _, err := os.Stat(serverPath); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect first-run configuration: %w", err)
+	}
+	cfg := DefaultConfig()
+	databaseDriver := os.Getenv("DATABASE_DRIVER")
+	if databaseDriver != "" {
+		cfg.Server.Database.Driver = databaseDriver
+	}
+	if value := os.Getenv("DATABASE_URL"); value != "" {
+		cfg.Server.Database.URL = value
+		scheme := strings.ToLower(strings.SplitN(value, ":", 2)[0])
+		if scheme == "libsql" || scheme == "https" {
+			if databaseDriver != "" && databaseDriver != "libsql" && databaseDriver != "turso" {
+				log.Printf("WARN DATABASE_URL scheme overrides DATABASE_DRIVER")
+			}
+			cfg.Server.Database.Driver = "libsql"
+		} else if scheme == "file" || !strings.Contains(value, "://") {
+			if databaseDriver != "" && databaseDriver != "sqlite" && databaseDriver != "sqlite2" && databaseDriver != "sqlite3" {
+				log.Printf("WARN DATABASE_URL scheme overrides DATABASE_DRIVER")
+			}
+			cfg.Server.Database.Driver = "sqlite"
+		}
+	}
+	if value := os.Getenv("CACHE_URL"); value != "" {
+		cfg.Server.Cache.URL = value
+		switch {
+		case strings.HasPrefix(strings.ToLower(value), "valkey://"), strings.HasPrefix(strings.ToLower(value), "valkeys://"):
+			cfg.Server.Cache.Type = "valkey"
+		case strings.HasPrefix(strings.ToLower(value), "redis://"), strings.HasPrefix(strings.ToLower(value), "rediss://"):
+			cfg.Server.Cache.Type = "redis"
+		}
+	}
+	var secretURLs = make(map[string]string)
+	if isCredentialURL(cfg.Server.Database.URL) {
+		secretURLs["database"] = cfg.Server.Database.URL
+		cfg.Server.Database.URL = ""
+	}
+	if isCredentialURL(cfg.Server.Cache.URL) {
+		secretURLs["cache"] = cfg.Server.Cache.URL
+		cfg.Server.Cache.URL = ""
+	}
+	if len(secretURLs) > 0 {
+		secretsPath := filepath.Join(filepath.Dir(serverPath), "secrets.yml")
+		if err := loadSecrets(cfg, secretsPath); err != nil {
+			return fmt.Errorf("initialize first-run secrets: %w", err)
+		}
+		secrets, err := readYAMLMapIfExists(secretsPath)
+		if err != nil {
+			return fmt.Errorf("read first-run secrets: %w", err)
+		}
+		for name, value := range secretURLs {
+			setYAMLPathOverride(secrets, []string{"server", name, "url"}, value)
+		}
+		if err := writeMergedSecrets(secretsPath, secrets); err != nil {
+			return fmt.Errorf("save first-run URL credentials: %w", err)
+		}
+		if _, exists := secretURLs["database"]; exists {
+			cfg.Server.Database.URL = ""
+		}
+		if _, exists := secretURLs["cache"]; exists {
+			cfg.Server.Cache.URL = ""
+		}
+	}
+	if err := saveConfig(cfg, serverPath); err != nil {
+		return fmt.Errorf("write first-run server configuration: %w", err)
+	}
+
+	title, tagline := os.Getenv("APPLICATION_NAME"), os.Getenv("APPLICATION_TAGLINE")
+	if title == "" && tagline == "" {
+		return nil
+	}
+	brandingPath := filepath.Join(filepath.Dir(serverPath), "yaml.d", "branding.yml")
+	if _, err := os.Stat(brandingPath); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect first-run branding configuration: %w", err)
+	}
+	branding := struct {
+		Server struct {
+			Branding BrandingConfig `yaml:"branding"`
+		} `yaml:"server"`
+	}{}
+	branding.Server.Branding.Title = title
+	branding.Server.Branding.Tagline = tagline
+	branding.Server.Branding.Description = tagline
+	encoded, err := yaml.Marshal(branding)
+	if err != nil {
+		return fmt.Errorf("encode first-run branding configuration: %w", err)
+	}
+	if err := writePrivateConfigFile(brandingPath, encoded); err != nil {
+		return fmt.Errorf("write first-run branding configuration: %w", err)
+	}
+	return nil
+}
+
+func writePrivateConfigFile(path string, content []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
 // saveConfig writes configuration to a YAML file
 func saveConfig(cfg *Config, path string) error {
 	dir := filepath.Dir(path)
@@ -205,37 +1861,201 @@ func saveConfig(cfg *Config, path string) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	content := generateConfigYAML(cfg)
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		return fmt.Errorf("failed to write config file: %w", err)
+	nodeConfig, err := generateNodeConfigYAML(cfg)
+	if err != nil {
+		return fmt.Errorf("encode node configuration: %w", err)
+	}
+	content := serverConfigHeader + "\n\n" + nodeConfig
+	tmp, err := os.CreateTemp(dir, ".server.yml-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("secure temporary config: %w", err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temporary config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temporary config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace config file: %w", err)
 	}
 
 	return nil
 }
 
+func generateNodeConfigYAML(cfg *Config) (string, error) {
+	type nodeDatabaseConfig struct {
+		Driver string `yaml:"driver"`
+		URL    string `yaml:"url,omitempty"`
+	}
+	type nodeCacheConfig struct {
+		Type          string `yaml:"type"`
+		URL           string `yaml:"url,omitempty"`
+		Host          string `yaml:"host"`
+		Port          int    `yaml:"port"`
+		Username      string `yaml:"username,omitempty"`
+		DB            int    `yaml:"db"`
+		TLS           bool   `yaml:"tls"`
+		TLSSkipVerify bool   `yaml:"tls_skip_verify"`
+		TLSCA         string `yaml:"tls_ca,omitempty"`
+		TLSCert       string `yaml:"tls_cert,omitempty"`
+		TLSKey        string `yaml:"tls_key,omitempty"`
+		PoolSize      int    `yaml:"pool_size"`
+		MinIdle       int    `yaml:"min_idle"`
+		Timeout       string `yaml:"timeout"`
+		Prefix        string `yaml:"prefix"`
+		TTL           string `yaml:"ttl"`
+	}
+	type nodeServerConfig struct {
+		Port      string `yaml:"port"`
+		Address   string `yaml:"address"`
+		FQDN      string `yaml:"fqdn"`
+		Mode      string `yaml:"mode"`
+		BaseURL   string `yaml:"baseurl"`
+		PIDFile   bool   `yaml:"pidfile"`
+		Daemonize bool   `yaml:"daemonize"`
+		SSL       struct {
+			Cert string `yaml:"cert,omitempty"`
+			Key  string `yaml:"key,omitempty"`
+		} `yaml:"ssl"`
+		TrustedProxies TrustedProxiesConfig `yaml:"trusted_proxies"`
+		Database       nodeDatabaseConfig   `yaml:"database"`
+		Cache          nodeCacheConfig      `yaml:"cache"`
+	}
+	databaseURL, cacheURL := cfg.Server.Database.URL, cfg.Server.Cache.URL
+	if isCredentialURL(databaseURL) {
+		databaseURL = ""
+	}
+	if isCredentialURL(cacheURL) {
+		cacheURL = ""
+	}
+	configuration := struct {
+		Server nodeServerConfig `yaml:"server"`
+	}{Server: nodeServerConfig{
+		Port: cfg.Server.Port, Address: cfg.Server.Address, FQDN: cfg.Server.FQDN,
+		Mode: cfg.Server.Mode, BaseURL: cfg.Server.BaseURL, PIDFile: cfg.Server.PIDFile,
+		Daemonize: cfg.Server.Daemonize,
+		SSL: struct {
+			Cert string `yaml:"cert,omitempty"`
+			Key  string `yaml:"key,omitempty"`
+		}{Cert: cfg.Server.SSL.Cert, Key: cfg.Server.SSL.Key},
+		TrustedProxies: cfg.Server.TrustedProxies,
+		Database:       nodeDatabaseConfig{Driver: cfg.Server.Database.Driver, URL: databaseURL},
+		Cache: nodeCacheConfig{
+			Type: cfg.Server.Cache.Type, URL: cacheURL, Host: cfg.Server.Cache.Host,
+			Port: cfg.Server.Cache.Port, Username: cfg.Server.Cache.Username, DB: cfg.Server.Cache.DB,
+			TLS: cfg.Server.Cache.TLS, TLSSkipVerify: cfg.Server.Cache.TLSSkipVerify,
+			TLSCA: cfg.Server.Cache.TLSCA, TLSCert: cfg.Server.Cache.TLSCert, TLSKey: cfg.Server.Cache.TLSKey,
+			PoolSize: cfg.Server.Cache.PoolSize, MinIdle: cfg.Server.Cache.MinIdle,
+			Timeout: cfg.Server.Cache.Timeout, Prefix: cfg.Server.Cache.Prefix, TTL: cfg.Server.Cache.TTL,
+		},
+	}}
+	encoded, err := yaml.Marshal(configuration)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
 // generateConfigYAML generates YAML content with comments
 func generateConfigYAML(cfg *Config) string {
-	return fmt.Sprintf(`# Quotes API Server Configuration
+	output := fmt.Sprintf(`# Quotes API Server Configuration
 
 server:
   port: "%s"
   fqdn: "%s"
   address: "%s"
+  baseurl: "%s"
+  pidfile: %t
+  daemonize: %t
+  mode: "%s"
+  update:
+    branch: "%s"
+    auto_install: %t
+    defer_days: %d
+    cli_min_version: "%s"
+  tokens:
+    max_linked: %d
+    cookie_max_age: "%s"
+    idle_purge_days: %d
+  trusted_proxies:
+    additional: %s
+    client_ip_header: "%s"
+  ssl:
+    cert: "%s"
+    key: "%s"
+  backup:
+    encryption:
+      enabled: %t
+    retention:
+      max_backups: %d
+      keep_weekly: %d
+      keep_monthly: %d
+      keep_yearly: %d
+      max_total_size: "%s"
+  restore:
+    max_archive_size: "%s"
+    max_expanded_size: "%s"
+    max_files: %d
+    max_file_size: "%s"
+    max_ratio: %d
+  compliance:
+    gdpr: %t
+    ccpa: %t
+    hipaa: %t
+    soc2: %t
+    pci_dss: %t
+    iso27001: %t
+    fedramp: %t
+    lgpd: %t
+    pipeda: %t
+    appi: %t
+    pdpa: %t
 
   metrics:
     enabled: %t
-    endpoint: "%s"
+    root:
+      enabled: %t
+    auth:
+      allow_unauthenticated: %t
     include_system: %t
-    include_app: %t
+    include_runtime: %t
+    loki:
+      max_entries: %d
+      max_age: "%s"
 
-  logging:
+  logs:
     access_format: "%s"
     level: "%s"
 
   rate_limit:
-    enabled: %t
-    requests: %d
-    window_seconds: %d
+    read:
+      requests: %d
+      window: %d
+    write:
+      requests: %d
+      window: %d
+    health:
+      requests: %d
+      window: %d
+    strict:
+      requests: %d
+      window: %d
+    auth_failures:
+      requests: %d
+      window: %d
+    global_burst: %d
 
 web-ui:
   theme: "%s"
@@ -252,19 +2072,71 @@ web-robots:
 web-security:
   admin: "%s"
   cors: "%s"
+cli:
+  binary_download:
+    dir: "{data_dir}/cli"
+    require_auth: false
 `,
 		cfg.Server.Port,
 		cfg.Server.FQDN,
 		cfg.Server.Address,
+		cfg.Server.BaseURL,
+		cfg.Server.PIDFile,
+		cfg.Server.Daemonize,
+		cfg.Server.Mode,
+		cfg.Server.Update.Branch,
+		cfg.Server.Update.AutoInstall,
+		cfg.Server.Update.DeferDays,
+		cfg.Server.Update.CLIMinVersion,
+		cfg.Server.Tokens.MaxLinked,
+		cfg.Server.Tokens.CookieMaxAge,
+		cfg.Server.Tokens.IdlePurgeDays,
+		formatStringSlice(cfg.Server.TrustedProxies.Additional),
+		cfg.Server.TrustedProxies.ClientIPHeader,
+		cfg.Server.SSL.Cert,
+		cfg.Server.SSL.Key,
+		cfg.Server.Backup.Encryption.Enabled,
+		cfg.Server.Backup.Retention.MaxBackups,
+		cfg.Server.Backup.Retention.KeepWeekly,
+		cfg.Server.Backup.Retention.KeepMonthly,
+		cfg.Server.Backup.Retention.KeepYearly,
+		cfg.Server.Backup.Retention.MaxTotalSize,
+		cfg.Server.Restore.MaxArchiveSize,
+		cfg.Server.Restore.MaxExpandedSize,
+		cfg.Server.Restore.MaxFiles,
+		cfg.Server.Restore.MaxFileSize,
+		cfg.Server.Restore.MaxRatio,
+		cfg.Server.Compliance.GDPR,
+		cfg.Server.Compliance.CCPA,
+		cfg.Server.Compliance.HIPAA,
+		cfg.Server.Compliance.SOC2,
+		cfg.Server.Compliance.PCIDSS,
+		cfg.Server.Compliance.ISO27001,
+		cfg.Server.Compliance.FedRAMP,
+		cfg.Server.Compliance.LGPD,
+		cfg.Server.Compliance.PIPEDA,
+		cfg.Server.Compliance.APPI,
+		cfg.Server.Compliance.PDPA,
 		cfg.Server.Metrics.Enabled,
-		cfg.Server.Metrics.Endpoint,
+		cfg.Server.Metrics.Root.Enabled,
+		cfg.Server.Metrics.Auth.AllowUnauthenticated,
 		cfg.Server.Metrics.IncludeSystem,
-		cfg.Server.Metrics.IncludeApp,
+		cfg.Server.Metrics.IncludeRuntime,
+		cfg.Server.Metrics.Loki.MaxEntries,
+		cfg.Server.Metrics.Loki.MaxAge,
 		cfg.Server.Logging.AccessFormat,
 		cfg.Server.Logging.Level,
-		cfg.Server.RateLimit.Enabled,
-		cfg.Server.RateLimit.Requests,
-		cfg.Server.RateLimit.WindowSeconds,
+		cfg.Server.RateLimit.Read.Requests,
+		cfg.Server.RateLimit.Read.Window,
+		cfg.Server.RateLimit.Write.Requests,
+		cfg.Server.RateLimit.Write.Window,
+		cfg.Server.RateLimit.Health.Requests,
+		cfg.Server.RateLimit.Health.Window,
+		cfg.Server.RateLimit.Strict.Requests,
+		cfg.Server.RateLimit.Strict.Window,
+		cfg.Server.RateLimit.AuthFailures.Requests,
+		cfg.Server.RateLimit.AuthFailures.Window,
+		cfg.Server.RateLimit.GlobalBurst,
 		cfg.WebUI.Theme,
 		cfg.WebUI.Logo,
 		cfg.WebUI.Favicon,
@@ -275,6 +2147,75 @@ web-security:
 		cfg.WebSecurity.Admin,
 		cfg.WebSecurity.CORS,
 	)
+	webSettings, _ := yaml.Marshal(struct {
+		Web WebConfig `yaml:"web"`
+	}{Web: cfg.Web})
+	return strings.Replace(output, "\nweb-ui:\n", "\n"+string(webSettings)+"\n"+formatServerSupplement(cfg)+"\nweb-ui:\n", 1)
+}
+
+// SetPublishPGPKey atomically updates the public-key exposure setting in the web area file.
+func SetPublishPGPKey(configPath string, enabled bool) error {
+	directory := filepath.Join(filepath.Dir(configPath), "yaml.d")
+	path := filepath.Join(directory, "web.yml")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return fmt.Errorf("create web configuration directory: %w", err)
+	}
+	if err := os.Chmod(directory, 0700); err != nil {
+		return fmt.Errorf("secure web configuration directory: %w", err)
+	}
+	document, err := readYAMLMapIfExists(path)
+	if err != nil {
+		return fmt.Errorf("read web configuration: %w", err)
+	}
+	setYAMLPath(document, []string{"web", "security", "publish_pgp_key"}, enabled)
+	encoded, err := yaml.Marshal(document)
+	if err != nil {
+		return fmt.Errorf("encode web configuration: %w", err)
+	}
+	if err := atomicWriteConfig(path, encoded, 0600); err != nil {
+		return fmt.Errorf("save PGP publishing setting: %w", err)
+	}
+	mu.Lock()
+	if current != nil {
+		current.Web.Security.PublishPGPKey = enabled
+	}
+	mu.Unlock()
+	return nil
+}
+
+func formatServerSupplement(cfg *Config) string {
+	csrf, _ := yaml.Marshal(struct {
+		CSRF CSRFConfig `yaml:"csrf"`
+	}{CSRF: cfg.Server.CSRF})
+	geo, _ := yaml.Marshal(cfg.Server.GeoIP)
+	tor, _ := yaml.Marshal(cfg.Server.Tor)
+	i2p, _ := yaml.Marshal(cfg.Server.I2P)
+	scheduler, _ := yaml.Marshal(cfg.Server.Scheduler)
+	notificationConfig := cfg.Server.Notifications
+	notificationConfig.Email.SMTP.Password = ""
+	notifications, _ := yaml.Marshal(notificationConfig)
+	contactSettings := cfg.Server.Contact
+	for _, recipient := range []*ContactRecipientConfig{&contactSettings.Admin, &contactSettings.Security, &contactSettings.Abuse, &contactSettings.General, &contactSettings.DPO} {
+		recipient.Webhooks = nil
+	}
+	contactYAML, _ := yaml.Marshal(contactSettings)
+	healthz, _ := yaml.Marshal(cfg.Server.Healthz)
+	branding, _ := yaml.Marshal(cfg.Server.Branding)
+	pagesConfig := cfg.Server.Pages
+	pagesConfig.Contact.CaptchaSecretKey = ""
+	pages, _ := yaml.Marshal(pagesConfig)
+	return indentYAML(string(csrf), 2) + "  geoip:\n" + indentYAML(string(geo), 4) + "  tor:\n" + indentYAML(string(tor), 4) + "  i2p:\n" + indentYAML(string(i2p), 4) + "  scheduler:\n" + indentYAML(string(scheduler), 4) + "  notifications:\n" + indentYAML(string(notifications), 4) + "  contact:\n" + indentYAML(string(contactYAML), 4) + "  healthz:\n" + indentYAML(string(healthz), 4) + "  branding:\n" + indentYAML(string(branding), 4) + "  pages:\n" + indentYAML(string(pages), 4)
+}
+
+func indentYAML(value string, spaces int) string {
+	prefix := strings.Repeat(" ", spaces)
+	lines := strings.Split(strings.TrimSuffix(value, "\n"), "\n")
+	for index := range lines {
+		if lines[index] != "" {
+			lines[index] = prefix + lines[index]
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func formatStringSlice(s []string) string {

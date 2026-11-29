@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*', '[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ forgejo.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_NAME: quotes
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+          - goos: windows
+            goarch: arm64
+            ext: .exe
+          - goos: freebsd
+            goarch: amd64
+          - goos: freebsd
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Validate release ref
+        run: |
+          VERSION="${FORGEJO_REF_NAME#v}"
+          if [ "${FORGEJO_REF_TYPE}" != "tag" ] || ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Stable releases require an existing vX.Y.Z or X.Y.Z tag; select a tag when dispatching manually"
+            exit 1
+          fi
+          TAG_REF="refs/tags/${FORGEJO_REF_NAME}"
+          if [ "$(git rev-parse "$TAG_REF^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            echo "ERROR: Release tag '${FORGEJO_REF_NAME}' does not point at the checked-out commit."
+            exit 1
+          fi
+      - name: Set build metadata
+        run: |
+          VERSION="${{ forgejo.ref_name }}"
+          VERSION="${VERSION#v}"
+          echo "VERSION=$VERSION" >> "$FORGEJO_ENV"
+          echo "COMMIT_ID=$(git rev-parse --short=7 HEAD)" >> "$FORGEJO_ENV"
+          BUILD_EPOCH=$(date -u +%s)
+          echo "BUILD_EPOCH=$BUILD_EPOCH" >> "$FORGEJO_ENV"
+          echo "BUILD_DATE=$(date -u -d "@$BUILD_EPOCH" +%Y-%m-%dT%H:%M:%SZ)" >> "$FORGEJO_ENV"
+          if [ -f site.txt ]; then echo "OFFICIAL_SITE=$(cat site.txt)" >> "$FORGEJO_ENV"; else echo "OFFICIAL_SITE=${OFFICIAL_SITE:-}" >> "$FORGEJO_ENV"; fi
+      - name: Build server binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          GOFLAGS: -buildvcs=false
+        run: |
+          LDFLAGS="-s -w -X main.Version=$VERSION -X main.CommitID=$COMMIT_ID -X main.BuildEpoch=$BUILD_EPOCH -X main.OfficialSite=$OFFICIAL_SITE"
+          go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_NAME-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./src
+      - name: Build CLI binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          GOFLAGS: -buildvcs=false
+        run: |
+          LDFLAGS="-s -w -X main.Version=$VERSION -X main.CommitID=$COMMIT_ID -X main.BuildEpoch=$BUILD_EPOCH -X main.OfficialSite=$OFFICIAL_SITE"
+          go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_NAME-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./src/client
+      - name: Build GUI client binary
+        if: hashFiles('src/client/gui_*.go') != '' && matrix.goos != 'freebsd'
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          GOFLAGS: -buildvcs=false
+        run: |
+          LDFLAGS="-s -w -X main.Version=$VERSION -X main.CommitID=$COMMIT_ID -X main.BuildEpoch=$BUILD_EPOCH -X main.OfficialSite=$OFFICIAL_SITE"
+          go build -trimpath -tags gui -ldflags "$LDFLAGS" -o "$PROJECT_NAME-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./src/client
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.PROJECT_NAME }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            ${{ env.PROJECT_NAME }}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
+            ${{ env.PROJECT_NAME }}-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: hashFiles('src/client/gui_*.go') != '' && matrix.goos != 'freebsd'
+        with:
+          name: ${{ env.PROJECT_NAME }}-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ env.PROJECT_NAME }}-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
+
+  release:
+    if: startsWith(forgejo.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: binaries
+          merge-multiple: true
+      - name: Package release
+        run: |
+          VERSION="${{ forgejo.ref_name }}"
+          VERSION="${VERSION#v}"
+          printf '%s\n' "$VERSION" > binaries/version.txt
+          tar --exclude='.git' --exclude='.github' --exclude='.gitea' --exclude='.forgejo' --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' -czf "binaries/${PROJECT_NAME}-${VERSION}-source.tar.gz" .
+          docker run --rm -v "$PWD":/app -w /app -e GOFLAGS=-buildvcs=false casjaysdev/go:latest \
+            cyclonedx-gomod mod -json -output "binaries/${PROJECT_NAME}-${VERSION}-sbom.cdx.json"
+          cd binaries
+          FILES=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          sha256sum $FILES > sha256.txt
+          sha512sum $FILES > sha512.txt
+      - name: Publish release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        env:
+          GITHUB_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          GITHUB_API_URL: ${{ forgejo.server_url }}/api/v1
+        with:
+          tag_name: ${{ forgejo.ref_name }}
+          name: Quotes ${{ forgejo.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: binaries/*
+          token: ${{ secrets.FORGEJO_TOKEN }}

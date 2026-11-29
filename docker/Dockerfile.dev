@@ -15,23 +15,25 @@ COPY . .
 RUN mkdir -p /app/binary && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -buildvcs=false -trimpath \
       -ldflags "-X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}' -X 'main.OfficialSite=${OFFICIAL_SITE}'" \
-      -o /app/binary/quotes ./src && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -buildvcs=false -trimpath \
-      -ldflags "-X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}'" \
-      -o /app/binary/quotes-cli ./src/client
+      -o /app/binary/quotes ./src
 
 FROM alpine:latest
 
-RUN apk add --no-cache bash curl git tini tor
+ARG VERSION=devel
+ARG BUILD_DATE
+ARG BUILD_EPOCH=0
+ARG COMMIT_ID=unknown
+ARG LICENSE=MIT
+
+RUN apk add --no-cache git curl bash tini tor i2pd tzdata ca-certificates
 COPY --from=builder /app/binary/quotes /usr/local/bin/quotes
-COPY --from=builder /app/binary/quotes-cli /usr/local/bin/quotes-cli
 COPY docker/rootfs/ /
 COPY docker/Dockerfile.dev /root/Dockerfile
 RUN chmod 755 /usr/local/bin/*
 
 ENV TZ=America/New_York \
     DATABASE_DIR=/data/db/sqlite \
-    DEBUG=true
+    MODE=development
 
 EXPOSE 80
 STOPSIGNAL SIGRTMIN+3

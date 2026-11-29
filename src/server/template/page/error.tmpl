@@ -1,0 +1,2 @@
+{{template "public.tmpl" .}}
+{{define "content"}}<header class="page-header"><h1 class="page-title">{{.title}}</h1></header><section class="section-card" aria-labelledby="error-title"><h2 id="error-title">{{t .lang "errors.next_steps"}}</h2><p>{{.message}}</p><a href="/" class="btn btn-primary">{{t .lang "errors.home_link"}}</a></section>{{end}}

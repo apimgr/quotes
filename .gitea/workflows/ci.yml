@@ -1,0 +1,157 @@
+name: CI
+
+env:
+  PROJECT_NAME: quotes
+  PROJECT_ORG: apimgr
+  INTERNAL_NAME: quotes
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    if: gitea.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: go vet ./...
+      - run: staticcheck ./...
+
+  test:
+    if: gitea.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    env:
+      CGO_ENABLED: "0"
+      GOFLAGS: -buildvcs=false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run tests with coverage
+        run: |
+          mkdir -p "/tmp/${PROJECT_ORG}"
+          COVDIR=$(mktemp -d "/tmp/${PROJECT_ORG}/${INTERNAL_NAME}-XXXXXX")
+          echo "COVDIR=$COVDIR" >> "$GITEA_ENV"
+          COVDATA="$COVDIR/data"
+          mkdir -p "$COVDATA"
+          chmod 0711 "$COVDIR"
+          TMPDIR="$COVDIR" go test -cover ./... -args -test.gocoverdir="$COVDATA"
+          go test -tags gui ./src/client
+          go tool covdata textfmt -i="$COVDATA" -o="$COVDIR/coverage.out"
+      - name: Enforce 60 percent coverage
+        run: |
+          PCT=$(go tool cover -func="$COVDIR/coverage.out" | awk '/^total:/ {gsub("%","",$3); print int($3)}')
+          if [ "$PCT" -lt 60 ]; then echo "coverage ${PCT}% is below 60%"; exit 1; fi
+
+  build:
+    if: gitea.event_name != 'schedule'
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    env:
+      CGO_ENABLED: "0"
+      GOFLAGS: -buildvcs=false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: go build ./...
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Select scan range
+        id: range
+        run: |
+          BASE=""; HEAD=""; RESULTS=verified
+          if [ "${{ gitea.event_name }}" = push ] && [ "${{ gitea.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            BASE="${{ gitea.event.before }}"; HEAD="${{ gitea.sha }}"; RESULTS=verified,unknown
+          elif [ "${{ gitea.event_name }}" = pull_request ]; then
+            BASE="${{ gitea.event.pull_request.base.sha }}"; HEAD="${{ gitea.event.pull_request.head.sha }}"; RESULTS=verified,unknown
+          fi
+          echo "base=$BASE" >> "$GITEA_OUTPUT"
+          echo "head=$HEAD" >> "$GITEA_OUTPUT"
+          echo "results=$RESULTS" >> "$GITEA_OUTPUT"
+      - name: Scan repository history
+        uses: trufflesecurity/trufflehog@b2b0a92070f206ab7b5a1105d82a7f2f48d92341 # v3.99.0
+        with:
+          base: ${{ steps.range.outputs.base }}
+          head: ${{ steps.range.outputs.head }}
+          extra_args: --results=${{ steps.range.outputs.results }} --exclude-paths=.github/trufflehog-exclude.txt
+
+  workflow-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Enforce action pinning and safe triggers
+        run: |
+          set -eu
+          if grep -R -nE '^\s*pull_request_target\s*:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null; then
+            echo 'pull_request_target is not allowed'; exit 1
+          fi
+          bad=$(grep -RnE '^\s*uses:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)
+          if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
+          bad_images=$(grep -RnE 'aquasec/trivy:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+          if [ -n "$bad_images" ]; then echo 'Third-party container images must be pinned by sha256 digest'; echo "$bad_images"; exit 1; fi
+
+  vuln-scan:
+    if: hashFiles('go.sum') != ''
+    runs-on: ubuntu-latest
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    env:
+      GOFLAGS: -buildvcs=false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: govulncheck ./...
+
+  license-scan:
+    if: gitea.event_name != 'schedule'
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check and save dependency licenses
+        run: bash scripts/verify-licenses.sh
+
+  image-scan:
+    if: hashFiles('docker/Dockerfile') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image for scanning
+        run: docker build -f docker/Dockerfile -t quotes:ci-scan .
+      - name: Scan image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --exit-code 1 --severity CRITICAL,HIGH quotes:ci-scan

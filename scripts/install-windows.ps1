@@ -1,112 +1,95 @@
-# install-windows.ps1 - Windows installer with NSSM service
-# Requires: PowerShell 5.0+ and Administrator privileges
-
-param(
-    [switch]$User = $false
-)
-
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+##@Version           :  202611242148-git
+# @@Author           :  apimgr
+# @@Contact          :  https://github.com/apimgr
+# @@License          :  WTFPL
+# @@ReadME            :  README.md
+# @@Copyright        :  Copyright (c) 2026 apimgr
+# @@Created          :  Tuesday, November 24, 2026 21:48 EST
+# @@File             :  install-windows.ps1
+# @@Description      :  Download and install the verified Quotes Windows release.
+# @@Changelog        :  Verify release checksums and use the binary service installer.
+# @@TODO             :  None
+# @@Other            :  Adds the binary directory to PATH.
+# @@Resource         :  https://github.com/apimgr/quotes/releases/latest
+# @@Terminal App     :  no
+# @@sudo/root        :  yes
+# @@Template         :  PowerShell
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+$Version = "202611242148-git"
 $ErrorActionPreference = "Stop"
 
-$PROJECTNAME = "quotes"
-$PROJECT_DISPLAY = "Quotes"
-$GITHUB_REPO = "apimgr/quotes"
-$VERSION = "latest"
-
-Write-Host "=== ${PROJECT_DISPLAY} Installer for Windows ===" -ForegroundColor Green
-
-# Detect architecture
-$ARCH = if ([Environment]::Is64BitOperatingSystem) {
-    if ([Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")) { "arm64" } else { "amd64" }
-} else { "amd64" }
-
-Write-Host "Architecture: $ARCH"
-
-# Check admin privileges
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-
-if ($isAdmin) {
-    $BIN_DIR = "C:\Program Files\${PROJECT_DISPLAY}"
-    $CONFIG_DIR = "${env:ProgramData}\${PROJECT_DISPLAY}\config"
-    $DATA_DIR = "${env:ProgramData}\${PROJECT_DISPLAY}\data"
-    $LOG_DIR = "${env:ProgramData}\${PROJECT_DISPLAY}\logs"
+$ProjectName = "quotes"
+$ProjectOrg = "apimgr"
+$ReleaseUrl = "https://github.com/$ProjectOrg/$ProjectName/releases/latest/download"
+$Architecture = [Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITECTURE")
+$ArchitectureOverride = [Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")
+if ($ArchitectureOverride -eq "ARM64" -or $Architecture -eq "ARM64") {
+    $Architecture = "arm64"
+} elseif ([Environment]::Is64BitOperatingSystem) {
+    $Architecture = "amd64"
 } else {
-    $BIN_DIR = "${env:LOCALAPPDATA}\${PROJECT_DISPLAY}\bin"
-    $CONFIG_DIR = "${env:APPDATA}\${PROJECT_DISPLAY}\config"
-    $DATA_DIR = "${env:APPDATA}\${PROJECT_DISPLAY}\data"
-    $LOG_DIR = "${env:APPDATA}\${PROJECT_DISPLAY}\logs"
+    throw "Quotes requires 64-bit Windows."
 }
 
-Write-Host "Install mode: $(if ($isAdmin) { 'System (Administrator)' } else { 'User' })"
+$Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$Principal = [Security.Principal.WindowsPrincipal]::new($Identity)
+$IsAdministrator = $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($IsAdministrator) {
+    $InstallDirectory = Join-Path $env:ProgramFiles "Quotes"
+} else {
+    $InstallDirectory = Join-Path $env:LOCALAPPDATA "Quotes\bin"
+}
 
-# Create directories
-New-Item -ItemType Directory -Force -Path $BIN_DIR | Out-Null
-New-Item -ItemType Directory -Force -Path $CONFIG_DIR | Out-Null
-New-Item -ItemType Directory -Force -Path $DATA_DIR | Out-Null
-New-Item -ItemType Directory -Force -Path "$DATA_DIR\db" | Out-Null
-New-Item -ItemType Directory -Force -Path $LOG_DIR | Out-Null
+$Asset = "$ProjectName-windows-$Architecture.exe"
+$ChecksumAsset = "sha256.txt"
+$TempRoot = Join-Path $env:TEMP $ProjectOrg
+$TempDirectory = Join-Path $TempRoot "$ProjectName-install-$([Guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Force -Path $TempDirectory | Out-Null
 
-# Download binary
-$BINARY_NAME = "${PROJECTNAME}-windows-${ARCH}.exe"
-$DOWNLOAD_URL = "https://github.com/${GITHUB_REPO}/releases/${VERSION}/download/${BINARY_NAME}"
-$BINARY_PATH = "${BIN_DIR}\${PROJECTNAME}.exe"
+try {
+    $DownloadedBinary = Join-Path $TempDirectory $Asset
+    $ChecksumPath = Join-Path $TempDirectory $ChecksumAsset
+    Invoke-WebRequest -Uri "$ReleaseUrl/$Asset" -OutFile $DownloadedBinary
+    Invoke-WebRequest -Uri "$ReleaseUrl/$ChecksumAsset" -OutFile $ChecksumPath
 
-Write-Host "Downloading ${BINARY_NAME}..."
-Invoke-WebRequest -Uri $DOWNLOAD_URL -OutFile $BINARY_PATH
+    $EscapedAsset = [Regex]::Escape($Asset)
+    $ChecksumPattern = "^([a-fA-F0-9]{64})\s+\*?\./$EscapedAsset$"
+    $ChecksumLine = Get-Content -LiteralPath $ChecksumPath | Where-Object { $_ -match $ChecksumPattern } | Select-Object -First 1
+    if (-not $ChecksumLine) {
+        throw "No SHA-256 checksum entry found for $Asset."
+    }
+    $ExpectedChecksum = [Regex]::Match($ChecksumLine, $ChecksumPattern).Groups[1].Value.ToUpperInvariant()
+    $ActualChecksum = (Get-FileHash -LiteralPath $DownloadedBinary -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($ExpectedChecksum -ne $ActualChecksum) {
+        throw "SHA-256 verification failed for $Asset."
+    }
 
-Write-Host "✓ Binary installed to ${BINARY_PATH}" -ForegroundColor Green
+    New-Item -ItemType Directory -Force -Path $InstallDirectory | Out-Null
+    $BinaryPath = Join-Path $InstallDirectory "$ProjectName.exe"
+    Move-Item -LiteralPath $DownloadedBinary -Destination $BinaryPath -Force
 
-# Download and install NSSM if admin
-if ($isAdmin) {
-    $NSSM_URL = "https://nssm.cc/release/nssm-2.24.zip"
-    $NSSM_ZIP = "${env:TEMP}\nssm.zip"
-    $NSSM_DIR = "${env:TEMP}\nssm-2.24"
+    $PathScope = if ($IsAdministrator) { "Machine" } else { "User" }
+    $CurrentPath = [Environment]::GetEnvironmentVariable("Path", $PathScope)
+    $PathEntries = @($CurrentPath -split ";" | Where-Object { $_ })
+    if ($InstallDirectory -notin $PathEntries) {
+        [Environment]::SetEnvironmentVariable("Path", (($PathEntries + $InstallDirectory) -join ";"), $PathScope)
+        $env:Path = "$env:Path;$InstallDirectory"
+    }
 
-    Write-Host "Downloading NSSM..."
-    Invoke-WebRequest -Uri $NSSM_URL -OutFile $NSSM_ZIP
-    Expand-Archive -Path $NSSM_ZIP -DestinationPath $env:TEMP -Force
-
-    $NSSM_EXE = if ($ARCH -eq "amd64") {
-        "${NSSM_DIR}\win64\nssm.exe"
+    Write-Host "Installed verified binary: $BinaryPath" -ForegroundColor Green
+    if ($IsAdministrator) {
+        & $BinaryPath --service --install
+        if ($LASTEXITCODE -ne 0) {
+            throw "The Quotes service installation failed with exit code $LASTEXITCODE."
+        }
+        Write-Host "Service installed and started. Inspect it with: sc.exe query quotes" -ForegroundColor Green
     } else {
-        "${NSSM_DIR}\win64\nssm.exe"
+        Write-Host "Run PowerShell as Administrator to install the Windows service."
+        Write-Host "Start the server manually with: `"$BinaryPath`" --port 8080"
     }
-
-    # Install service
-    & $NSSM_EXE install $PROJECTNAME $BINARY_PATH
-    & $NSSM_EXE set $PROJECTNAME AppDirectory $BIN_DIR
-    & $NSSM_EXE set $PROJECTNAME AppEnvironmentExtra "CONFIG_DIR=${CONFIG_DIR}" "DATA_DIR=${DATA_DIR}" "LOGS_DIR=${LOG_DIR}"
-    & $NSSM_EXE set $PROJECTNAME DisplayName "${PROJECT_DISPLAY} API"
-    & $NSSM_EXE set $PROJECTNAME Description "${PROJECT_DISPLAY} API Server - 27,500 quotes and jokes"
-    & $NSSM_EXE set $PROJECTNAME Start SERVICE_AUTO_START
-    & $NSSM_EXE start $PROJECTNAME
-
-    Write-Host "✓ Service installed and started" -ForegroundColor Green
-    Write-Host "  sc query ${PROJECTNAME}"
-    Write-Host "  net start ${PROJECTNAME}"
-    Write-Host "  net stop ${PROJECTNAME}"
-} else {
-    Write-Host "User install: Run manually with: ${BINARY_PATH}" -ForegroundColor Yellow
-}
-
-# Add to PATH
-if ($isAdmin) {
-    $currentPath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    if ($currentPath -notlike "*${BIN_DIR}*") {
-        [Environment]::SetEnvironmentVariable("Path", "$currentPath;$BIN_DIR", "Machine")
-        Write-Host "✓ Added to system PATH" -ForegroundColor Green
-    }
-} else {
-    $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($currentPath -notlike "*${BIN_DIR}*") {
-        [Environment]::SetEnvironmentVariable("Path", "$currentPath;$BIN_DIR", "User")
-        Write-Host "✓ Added to user PATH" -ForegroundColor Green
+} finally {
+    if (Test-Path -LiteralPath $TempDirectory) {
+        Remove-Item -LiteralPath $TempDirectory -Recurse -Force
     }
 }
-
-Write-Host ""
-Write-Host "✓ Installation complete!" -ForegroundColor Green
-Write-Host ""
-Write-Host "Admin credentials: ${CONFIG_DIR}\admin-credentials.txt"
-Write-Host "Configuration: ${CONFIG_DIR}\"
-Write-Host "Data: ${DATA_DIR}\"
-Write-Host "Logs: ${LOG_DIR}\"

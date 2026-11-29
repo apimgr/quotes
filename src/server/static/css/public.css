@@ -1,0 +1,10 @@
+@layer pages {
+  body > main > .container {
+    padding-block: var(--space-2) var(--space-8);
+  }
+
+  body > .site-header,
+  body > .site-footer {
+    flex: 0 0 auto;
+  }
+}

@@ -2,11 +2,11 @@ package catalog
 
 import (
 	"crypto/rand"
-	"math/big"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -49,6 +49,8 @@ type sourceRecord struct {
 	Joke      string `json:"joke"`
 	Author    string `json:"author"`
 	Character string `json:"character"`
+	Category  string `json:"category"`
+	Source    string `json:"source"`
 }
 
 // LoadEmbedded reads all quote collections embedded in the application binary.
@@ -91,7 +93,7 @@ func New(collections map[string][]byte) (*Catalog, error) {
 			if author == "" {
 				author = record.Character
 			}
-			if record.ID < 1 || strings.TrimSpace(text) == "" {
+			if record.ID < 1 || strings.TrimSpace(text) == "" || record.Category != category || record.Source != "original" {
 				return nil, fmt.Errorf("%s collection contains an invalid record", category)
 			}
 			quote := Quote{ID: len(c.all) + 1, Quote: text, Author: author, Category: category}

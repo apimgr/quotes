@@ -25,6 +25,7 @@ Quote reads are public and read-only. MCP and owner-token management require the
 | GET | `/api/v1/server/security` | Security contact information and conditional PGP key fingerprint |
 | GET | `/api/v1/server/security/policy` | Vulnerability disclosure policy |
 | GET | `/api/v1/server/security/thanks` | Security acknowledgments |
+| POST | `/api/v1/server/reports/{name}` | Public browser CSP and network reports; accepts `application/csp-report` or `application/reports+json` and returns an empty `204` |
 | GET | `/api/v1/server/metrics[/{service}]` | Internal metrics; each service requires its own Bearer token. |
 | GET | `/api/metrics[/{service}]` | Unversioned internal metrics aliases. |
 | GET | `/metrics[/{service}]` | Root internal aliases when `server.metrics.root.enabled` is true. |
@@ -52,7 +53,9 @@ Linked-token list responses use `data.primary`, `data.linked`, and `data.max_lin
 
 For create and update, `expires` accepts `never`, `7d`, `30d`, `90d`, or `1y`. Alternatively, `expires_on` accepts a `YYYY-MM-DD` UTC date; the token remains valid for that whole day and expires at midnight UTC the following day. A past date or sending both fields is rejected.
 
-Lists default to 250 items and allow up to 1000. Invalid categories, IDs, and pagination values return an error. The server applies configured per-client rate limits and request-size limits. API routes return JSON to browser and API clients; `Accept: text/plain` requests readable text output across JSON endpoints. The health API also has an explicit `.txt` endpoint.
+Lists default to 250 items and allow up to 1000. Invalid categories, IDs, and pagination values return an error. The server applies persistent sliding-window limits by request class: reads, writes, health checks, strict token-management actions, and authentication failures, with an additional global burst ceiling. Unauthenticated requests are keyed by normalized client IP; valid Bearer credentials are keyed by token ID. Limits are configured under `server.rate_limit` in `yaml.d/security.yml`. Request-size limits apply separately. API routes return JSON to browser and API clients; `Accept: text/plain` requests readable text output across JSON endpoints. The health API also has an explicit `.txt` endpoint.
+
+Health responses include core checks and overlay checks when enabled. They also include stable `data_*` checks for the bundled quote collections and, when GeoIP is enabled, `geoip_*` checks for each database. Missing or stale optional GeoIP data reports `degraded`; it does not make the service unhealthy.
 
 ## Public feeds and discovery
 
@@ -66,7 +69,7 @@ Metrics services are `prometheus`, `grafana`, and `loki`. `/server/metrics` is t
 
 ## Examples
 
-Replace `YOUR_SERVER` with the host name of your Quotes instance:
+Replace `YOUR_SERVER` with the DNS name or address of your Quotes instance:
 
 ```sh
 curl -q -LSsf 'https://YOUR_SERVER/api/v1/quotes/random?category=programming'
@@ -78,6 +81,6 @@ GraphQL supports `quote(id)`, `randomQuote(category)`, `quotes(category, author,
 
 ## Browser pages
 
-The server-rendered catalog at `/` supports category and author filters and pagination. `/server/preferences` changes appearance and language; `/server/preferences/sync` exports or imports browser preferences. Theme and language cookies are stored only after the visitor accepts the preference-cookie category on that device; a save or import does not count as consent. When `server.privacy.data.sold` is enabled, `/server/privacy` and `/server/preferences` show the CCPA opt-out and `POST /server/ccpa` saves the device choice. `/server/preferences/tokens` issues, restores, and manages anonymous owner credentials without accounts. `/random` selects a random quote and `/quotes/{id}` shows a quote by ID. Standard pages include `/server/about`, `/server/help`, `/server/help/mcp`, `/server/healthz`, `/server/privacy`, `/server/terms`, `/server/dpo`, `/server/security`, `/server/security/policy`, `/server/security/thanks`, and `/server/contact`. The contact form accepts only abuse, DMCA, privacy, and security reports and is reached through the security page or security.txt. Interactive references are at `/server/docs/swagger` and `/server/docs/graphql`.
+The server-rendered catalog at `/` supports category and author filters and pagination. `/server/preferences` changes appearance and language; `/server/preferences/sync` exports or imports browser preferences. Theme and language cookies are stored only after the visitor accepts the preference-cookie category on that device; a save or import does not count as consent. When `server.privacy.data.sold` is enabled, `/server/privacy` and `/server/preferences` show the CCPA opt-out and `POST /server/ccpa` saves the device choice. `/server/preferences/tokens` issues, restores, and manages anonymous owner credentials without accounts. `/random` selects a random quote and `/quotes/{id}` shows a quote by ID. Standard pages include `/server/about`, `/server/help`, `/server/help/mcp`, `/server/healthz`, `/server/privacy`, `/server/terms`, `/server/dpo`, `/server/security`, `/server/security/policy`, `/server/security/thanks`, and `/server/contact`. The emailed `/server/security/report/{tracking_id}?token=...` link opens a one-use status page; it has no API mirror. The contact form accepts only abuse, DMCA, privacy, and security reports. It is linked from the security page and security.txt and is also available directly when enabled. Interactive references are at `/server/docs/swagger` and `/server/docs/graphql`.
 
 Frontend routes return HTML for browser requests. `Accept: text/html` selects HTML, `Accept: text/plain` returns a readable text rendering, and `Accept: application/json` returns the paired API representation where one exists. HTTP tools such as curl receive readable text when they omit an explicit browser format. Text browsers such as Lynx and w3m receive server-rendered HTML with executable scripts removed. The preference and reporting pages remain standard server-rendered forms. `/server/docs/swagger` serves its version-pinned Swagger UI assets locally and includes an OpenAPI JSON fallback when JavaScript is unavailable; `/server/docs/graphql` serves its version-pinned GraphiQL assets locally and links directly to the GraphQL endpoint for no-JavaScript clients.

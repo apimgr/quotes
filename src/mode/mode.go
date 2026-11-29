@@ -5,21 +5,23 @@ import (
 	"os"
 	"strings"
 	"sync"
+
+	"github.com/apimgr/quotes/src/config"
 )
 
 // Mode represents the application's operating mode
 type Mode string
 
 const (
-	// Production mode - optimized for production with minimal logging and caching enabled
-	Production Mode = "production"
-	// Development mode - verbose logging, debug endpoints, and no caching
+	Production  Mode = "production"
 	Development Mode = "development"
+	Debug       Mode = "debug"
 )
 
 var (
-	currentMode Mode = Production // Default mode
-	modeMutex   sync.RWMutex
+	currentMode  Mode = Production // Default mode
+	debugEnabled bool
+	modeMutex    sync.RWMutex
 )
 
 // Get returns the current application mode
@@ -48,18 +50,56 @@ func ParseMode(s string) (Mode, error) {
 	normalized := strings.ToLower(strings.TrimSpace(s))
 
 	switch normalized {
-	case "dev", "development":
+	case "dev", "devel", "development":
 		return Development, nil
 	case "prod", "production":
 		return Production, nil
+	case "debug":
+		return Debug, nil
 	default:
-		return Production, fmt.Errorf("invalid mode: %s (valid options: dev, development, prod, production)", s)
+		return Production, fmt.Errorf("invalid mode: %s (valid options: production, development, debug)", s)
 	}
 }
 
 // IsDevelopment returns true if the current mode is Development
 func IsDevelopment() bool {
 	return Get() == Development
+}
+
+func IsDebug() bool { return Get() == Debug }
+
+func IsDebugEnabled() bool {
+	modeMutex.RLock()
+	defer modeMutex.RUnlock()
+	return debugEnabled
+}
+
+func Configure(cliMode string, cliModeSet bool, configMode string, cliDebug bool, cliDebugSet bool) error {
+	selected := strings.TrimSpace(configMode)
+	if selected == "" {
+		selected = "production"
+	}
+	if env := strings.TrimSpace(os.Getenv("MODE")); env != "" {
+		selected = env
+	}
+	if cliModeSet {
+		selected = cliMode
+	}
+	parsed, err := ParseMode(selected)
+	if err != nil {
+		return err
+	}
+	debug := parsed == Debug
+	if env, ok := os.LookupEnv("DEBUG"); ok {
+		debug = config.ParseBoolOrDefault("DEBUG", env, debug)
+	}
+	if cliDebugSet {
+		debug = cliDebug
+	}
+	modeMutex.Lock()
+	currentMode, debugEnabled = parsed, debug
+	modeMutex.Unlock()
+	return nil
 }
 
 // IsProduction returns true if the current mode is Production
@@ -91,7 +131,7 @@ func GetErrorDetail(err error) string {
 		return ""
 	}
 
-	if IsDevelopment() {
+	if !IsProduction() {
 		return err.Error()
 	}
 
@@ -101,7 +141,7 @@ func GetErrorDetail(err error) string {
 // ShouldShowDebugEndpoints returns true if debug endpoints should be enabled
 // Debug endpoints include /debug/pprof/* and /debug/vars
 func ShouldShowDebugEndpoints() bool {
-	return IsDevelopment()
+	return IsDebugEnabled()
 }
 
 // GetCacheHeaders returns appropriate cache control headers based on mode
@@ -125,7 +165,7 @@ func GetCacheHeaders() map[string]string {
 
 // GetLogLevel returns the appropriate log level for the current mode
 func GetLogLevel() string {
-	if IsDevelopment() {
+	if !IsProduction() {
 		return "debug"
 	}
 	return "info"
@@ -147,9 +187,7 @@ func ShouldEnableAutoReload() bool {
 }
 
 // ShouldEnableProfiling returns true if profiling should be enabled
-func ShouldEnableProfiling() bool {
-	return IsDevelopment()
-}
+func ShouldEnableProfiling() bool { return IsDebugEnabled() }
 
 // String returns the string representation of the Mode
 func (m Mode) String() string {

@@ -1,0 +1,21 @@
+* @casjay
+
+# Workflow and release policy
+/.github/ @casjay
+/.gitea/ @casjay
+/.forgejo/ @casjay
+/.gitlab-ci.yml @casjay
+/Jenkinsfile @casjay
+/docker/ @casjay
+/scripts/ @casjay
+
+# Security-sensitive implementation paths
+/src/config/ @casjay
+/src/contact/ @casjay
+/src/database/ @casjay
+/src/owner/ @casjay
+/src/overlay/ @casjay
+/src/securitypgp/ @casjay
+/src/server/ @casjay
+/src/service/update.go @casjay
+/src/client/update*.go @casjay

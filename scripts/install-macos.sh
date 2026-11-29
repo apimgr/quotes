@@ -1,119 +1,109 @@
-#!/bin/bash
-# install-macos.sh - macOS installer with launchd service
-# Supports: Intel (amd64) and Apple Silicon (arm64)
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+##@Version           :  202611242202-git
+# @@Author           :  apimgr
+# @@Contact          :  https://github.com/apimgr
+# @@License          :  WTFPL
+# @@ReadME            :  README.md
+# @@Copyright        :  Copyright (c) 2026 apimgr
+# @@Created          :  Tuesday, November 24, 2026 22:02 EST
+# @@File             :  install-macos.sh
+# @@Description      :  Download and install the verified Quotes macOS release.
+# @@Changelog        :  Use release checksums and the binary service installer.
+# @@TODO             :  None
+# @@Other            :  Installs to /usr/local/bin as root or ~/.local/bin as a user.
+# @@Resource         :  https://github.com/apimgr/quotes/releases/latest
+# @@Terminal App     :  no
+# @@sudo/root        :  yes
+# @@Template         :  shell/bash
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+# shellcheck disable=SC1001,SC1003,SC2001,SC2003,SC2016,SC2031,SC2090,SC2115,SC2120,SC2155,SC2199,SC2229,SC2317,SC2329
+# - - - - - - - - - - - - - - - - - - - - - - - - -
+APPNAME="${0##*/}"
+VERSION="202611242202-git"
+RUN_USER="${USER:-$(id -un)}"
+SET_UID="${UID:-$(id -u)}"
+SCRIPT_SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set -eo pipefail
 
-set -e
+PROJECT_NAME="quotes"
+PROJECT_ORG="apimgr"
+RELEASE_URL="https://github.com/${PROJECT_ORG}/${PROJECT_NAME}/releases/latest/download"
+ARCH=""
+BIN_DIR=""
+INSTALL_TMP=""
 
-PROJECTNAME="quotes"
-PROJECT_DISPLAY="Quotes"
-GITHUB_REPO="apimgr/quotes"
-VERSION="latest"
+__die() {
+  printf 'ERROR: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+__download() {
+  local asset="$1"
+  local destination="$2"
+  curl -q -LSsf "${RELEASE_URL}/${asset}" -o "$destination" || __die "Failed to download ${asset}."
+}
 
-echo -e "${GREEN}=== ${PROJECT_DISPLAY} Installer for macOS ===${NC}"
+__verify_checksum() {
+  local asset="$1"
+  local expected actual
+  expected=$(awk -v asset="./${asset}" '$2 == asset { print $1; found=1; exit } END { if (!found) exit 1 }' "${INSTALL_TMP}/sha256.txt") || __die "No checksum entry for ${asset}."
+  if command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "${INSTALL_TMP}/${asset}" | awk '{ print $1 }')
+  else
+    actual=$(sha256 -q "${INSTALL_TMP}/${asset}")
+  fi
+  [[ "$expected" == "$actual" ]] || __die "Checksum verification failed for ${asset}."
+}
 
-# Detect architecture
-ARCH=$(uname -m)
-case $ARCH in
-    x86_64)  ARCH="amd64" ;;
-    arm64)   ARCH="arm64" ;;
-    *)
-        echo -e "${RED}Unsupported architecture: $ARCH${NC}"
-        exit 1
-        ;;
+__help() {
+  printf '%s %s\nUsage: %s [-h|--help|-V|--version]\n' "$APPNAME" "$VERSION" "$APPNAME"
+  printf 'Downloads and installs the verified macOS binary for %s.\n' "$RUN_USER"
+  printf 'Documentation: %s/../docs/installation.md\n' "$SCRIPT_SRC_DIR"
+}
+
+case "${1:-}" in
+  "") ;;
+  -h | --help)
+    __help
+    exit 0
+    ;;
+  -V | --version)
+    printf '%s %s\n' "$APPNAME" "$VERSION"
+    exit 0
+    ;;
+  *) __die "Unknown argument: $1. Run ${APPNAME} --help." ;;
 esac
 
-echo "Architecture: $ARCH ($(uname -m))"
+case "$(uname -m)" in
+  x86_64 | amd64) ARCH="amd64" ;;
+  arm64 | aarch64) ARCH="arm64" ;;
+  *) __die "Unsupported macOS architecture: $(uname -m)" ;;
+esac
 
-# Detect if running with sudo
-if [ "$EUID" -eq 0 ]; then
-    IS_ROOT=true
-    BIN_DIR="/usr/local/bin"
-    CONFIG_DIR="/Library/Application Support/${PROJECT_DISPLAY}"
-    DATA_DIR="/Library/Application Support/${PROJECT_DISPLAY}/data"
-    LOG_DIR="/Library/Logs/${PROJECT_DISPLAY}"
-    LAUNCHD_DIR="/Library/LaunchDaemons"
+if [[ "$SET_UID" -eq 0 ]]; then
+  BIN_DIR="/usr/local/bin"
 else
-    IS_ROOT=false
-    BIN_DIR="$HOME/.local/bin"
-    CONFIG_DIR="$HOME/Library/Application Support/${PROJECT_DISPLAY}"
-    DATA_DIR="$HOME/Library/Application Support/${PROJECT_DISPLAY}/data"
-    LOG_DIR="$HOME/Library/Logs/${PROJECT_DISPLAY}"
-    LAUNCHD_DIR="$HOME/Library/LaunchAgents"
+  BIN_DIR="${HOME}/.local/bin"
 fi
 
-echo "Install mode: $([ "$IS_ROOT" = true ] && echo "System (sudo)" || echo "User")"
+TEMP_ROOT="${TMPDIR:-/tmp}/${PROJECT_ORG}"
+mkdir -p "$TEMP_ROOT"
+umask 077
+INSTALL_TMP=$(mktemp -d "${TEMP_ROOT}/${PROJECT_NAME}-install-XXXXXX")
+trap 'rm -rf "$INSTALL_TMP"' EXIT
 
-# Create directories
-mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$LAUNCHD_DIR"
-mkdir -p "$DATA_DIR/db"
+ASSET="${PROJECT_NAME}-darwin-${ARCH}"
+__download "$ASSET" "${INSTALL_TMP}/${ASSET}"
+__download "sha256.txt" "${INSTALL_TMP}/sha256.txt"
+__verify_checksum "$ASSET"
 
-# Download binary
-echo "Downloading ${PROJECTNAME}-macos-${ARCH}..."
-DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/${VERSION}/download/${PROJECTNAME}-macos-${ARCH}"
+mkdir -p "$BIN_DIR"
+install -m 0755 "${INSTALL_TMP}/${ASSET}" "${BIN_DIR}/${PROJECT_NAME}"
+xattr -d com.apple.quarantine "${BIN_DIR}/${PROJECT_NAME}" 2>/dev/null || true
+printf 'Installed verified binary: %s/%s\n' "$BIN_DIR" "$PROJECT_NAME"
 
-curl -L -o "${BIN_DIR}/${PROJECTNAME}" "$DOWNLOAD_URL"
-chmod +x "${BIN_DIR}/${PROJECTNAME}"
-echo -e "${GREEN}✓ Binary installed to ${BIN_DIR}/${PROJECTNAME}${NC}"
+"${BIN_DIR}/${PROJECT_NAME}" --service --install
 
-# Create launchd plist
-PLIST_FILE="${LAUNCHD_DIR}/com.${GITHUB_REPO//\//.}.${PROJECTNAME}.plist"
-
-cat > "$PLIST_FILE" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.apimgr.quotes</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${BIN_DIR}/${PROJECTNAME}</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>CONFIG_DIR</key>
-        <string>${CONFIG_DIR}</string>
-        <key>DATA_DIR</key>
-        <string>${DATA_DIR}</string>
-        <key>LOGS_DIR</key>
-        <string>${LOG_DIR}</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>${LOG_DIR}/stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>${LOG_DIR}/stderr.log</string>
-</dict>
-</plist>
-EOF
-
-# Load service
-if [ "$IS_ROOT" = true ]; then
-    launchctl load "$PLIST_FILE"
-    echo -e "${GREEN}✓ Service installed and started${NC}"
-    echo "  launchctl list | grep ${PROJECTNAME}"
-else
-    launchctl load "$PLIST_FILE"
-    echo -e "${GREEN}✓ User service installed and started${NC}"
-fi
-
-echo -e "${GREEN}✓ Installation complete!${NC}"
-echo ""
-echo "Admin credentials: ${CONFIG_DIR}/admin-credentials.txt"
-echo "Configuration: ${CONFIG_DIR}/"
-echo "Data: ${DATA_DIR}/"
-echo "Logs: ${LOG_DIR}/"
-echo ""
-echo "Service management:"
-echo "  launchctl list | grep ${PROJECTNAME}"
-echo "  launchctl stop com.apimgr.quotes"
-echo "  launchctl start com.apimgr.quotes"
+# ex: ts=2 sw=2 et filetype=sh
