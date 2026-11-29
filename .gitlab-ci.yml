@@ -79,9 +79,12 @@ workflow-policy:
   image: $BUILD_IMAGE
   script:
     - |
+      if grep -RniE '^[[:space:]]*pull_request_target[[:space:]]*:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null; then
+        echo "ERROR: pull_request_target is forbidden for untrusted code"; exit 1
+      fi
       bad=$(grep -RnE '^[[:space:]]*uses:' .github/ .gitea/ .forgejo/ 2>/dev/null | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)
-      if [ -n "$bad" ]; then echo "unpinned actions found:"; echo "$bad"; exit 1; fi
-      bad_images=$(grep -nE '^[[:space:]]*(image:|name:)[[:space:]].*(trufflesecurity/trufflehog:|docker(:|/)|aquasec/trivy:|registry\.gitlab\.com/gitlab-org/release-cli:)' .gitlab-ci.yml | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+      if [ -n "$bad" ]; then echo "ERROR: unpinned actions found:"; echo "$bad"; exit 1; fi
+      bad_images=$(grep -nE '^[[:space:]]*(image:|name:)[[:space:]]*(trufflesecurity/trufflehog:|docker(:|/)|aquasec/trivy:|registry\.gitlab\.com/gitlab-org/release-cli:)' .gitlab-ci.yml | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
       if [ -n "$bad_images" ]; then echo "ERROR: GitLab CI images must be pinned by sha256 digest"; echo "$bad_images"; exit 1; fi
 
 vuln-scan:
@@ -295,8 +298,9 @@ test:
     - PCT=$(go tool cover -func="$COVDIR/coverage.out" | awk '/^total:/ {gsub("%","",$3); print int($3)}')
     - if [ "$PCT" -lt 60 ]; then echo "coverage ${PCT}% is below the 60% threshold"; exit 1; fi
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Devel Build"'
     - if: $CI_COMMIT_TAG =~ /^v?\d+\.\d+\.\d+/
-    - if: $CI_COMMIT_BRANCH == "main"
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
     - if: $CI_COMMIT_TAG =~ /-beta$/
 
 # =============================================================================
@@ -487,10 +491,8 @@ build:devel:
       dotenv: release.env
     expire_in: 1 day
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
-    - if: $CI_COMMIT_BRANCH == "main"
-      when: manual
-      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Devel Build"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
 
 # =============================================================================
 # SBOM (CycloneDX) - one job per channel so the SBOM file name matches that
@@ -545,10 +547,8 @@ sbom:devel:
       - ${PROJECT_NAME}-*-sbom.cdx.json
     expire_in: 1 day
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
-    - if: $CI_COMMIT_BRANCH == "main"
-      when: manual
-      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Devel Build"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
 
 # =============================================================================
 # RELEASE PUBLISH (Beta + Devel) - real GitLab Release objects, mirroring the
@@ -681,10 +681,8 @@ release:devel:
         - name: "sha512.txt"
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_SHA}/raw/sha512.txt?job=release:devel"
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
-    - if: $CI_COMMIT_BRANCH == "main"
-      when: manual
-      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Devel Build"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'
 
 # =============================================================================
 # DOCKER BUILDS
@@ -840,4 +838,5 @@ docker:devel:
   rules:
     - if: $CI_COMMIT_TAG
       when: never
-    - if: $CI_COMMIT_BRANCH == "main"
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Devel Devel Image Build"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"'

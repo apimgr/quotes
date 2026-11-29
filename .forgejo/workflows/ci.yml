@@ -119,8 +119,7 @@ jobs:
           fi
           bad=$(grep -RnE '^\s*uses:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null | grep -vE '@[0-9a-f]{40}([[:space:]]|$)' || true)
           if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
-          trivy_image='aquasec/trivy:'
-          bad_images=$(grep -RnE "docker run .* ${trivy_image}" .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+          bad_images=$(grep -RnE 'aquasec/[t]rivy:' .github/workflows .gitea/workflows .forgejo/workflows 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
           if [ -n "$bad_images" ]; then echo 'Third-party container images must be pinned by sha256 digest'; echo "$bad_images"; exit 1; fi
 
   vuln-scan:
@@ -155,4 +154,4 @@ jobs:
         run: docker build -f docker/Dockerfile -t quotes:ci-scan .
       - name: Scan image
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --exit-code 1 --severity CRITICAL,HIGH quotes:ci-scan
+          docker run --rm --name "quotes-trivy-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --exit-code 1 --severity CRITICAL,HIGH quotes:ci-scan

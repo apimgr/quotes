@@ -300,7 +300,7 @@ func cliBinaryDownloadHandlerWithSettings(ownerService *owners.Service, operator
 				if token != "" {
 					details["token_prefix"] = tokenPrefix(token)
 				}
-				auditRequest(r, logging.AuditRecord{Event: "cli.token_rejected", Category: "authentication", Severity: "warning", Actor: logging.Actor{Type: "cli"}, Details: details, Source: "api", Result: "failure"})
+				auditRequest(r, logging.AuditRecord{Event: "cli.token_rejected", Category: "authentication", Severity: "warn", Actor: logging.Actor{Type: "cli"}, Details: details, Source: "api", Result: "failure"})
 			}
 			writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
 			return

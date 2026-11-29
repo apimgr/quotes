@@ -281,7 +281,16 @@ pipeline {
 
         stage('Release: Devel') {
             agent { label 'amd64' }
-            when { expression { env.BUILD_TYPE == 'devel' } }
+            when {
+                allOf {
+                    expression { env.BUILD_TYPE == 'devel' }
+                    expression {
+                        def timerTriggered = !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+                        def utcHour = new Date(currentBuild.startTimeInMillis).format('H', TimeZone.getTimeZone('UTC'))
+                        !timerTriggered || utcHour == '3'
+                    }
+                }
+            }
             steps {
                 script {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
@@ -369,7 +378,16 @@ pipeline {
 
         stage('Docker: Devel') {
             agent { label 'amd64' }
-            when { branch 'main' }
+            when {
+                allOf {
+                    branch 'main'
+                    expression {
+                        def timerTriggered = !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause').isEmpty()
+                        def utcHour = new Date(currentBuild.startTimeInMillis).format('H', TimeZone.getTimeZone('UTC'))
+                        !timerTriggered || utcHour == '4'
+                    }
+                }
+            }
             steps {
                 sh 'printf "%s" "$GIT_TOKEN" | docker login "${REGISTRY%%/*}" -u "$PROJECT_ORG" --password-stdin'
                 sh """

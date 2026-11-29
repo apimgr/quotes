@@ -43,22 +43,25 @@ func TestApplicationHealthRegistryRegistersQuoteAndGeoIPDatasets(t *testing.T) {
 	}
 	now := time.Now()
 	withoutGeoIP := buildApplicationHealthRegistry(store, nil, false).Snapshot(now)
-	wantQuoteKeys := []string{"data_quotes", "data_anime", "data_chucknorris", "data_dadjokes", "data_programming"}
+	wantQuoteKeys := []string{"data_quotes", "data_anime", "data_chucknorris", "data_dadjokes", "data_programming", "cve_nvd"}
 	if got := healthCheckKeys(withoutGeoIP); !reflect.DeepEqual(got, wantQuoteKeys) {
 		t.Fatalf("GeoIP-disabled check keys = %#v, want %#v", got, wantQuoteKeys)
 	}
-	for _, check := range withoutGeoIP {
+	for _, check := range withoutGeoIP[:len(wantQuoteKeys)-1] {
 		if check.Status != "ok" || !check.Critical {
 			t.Errorf("quote dataset check = %#v, want critical ok", check)
 		}
 	}
+	if check := withoutGeoIP[len(withoutGeoIP)-1]; check.Key != "cve_nvd" || check.Status != "error" || check.Critical {
+		t.Errorf("missing vulnerability database check = %#v, want non-critical error", check)
+	}
 
 	withGeoIP := buildApplicationHealthRegistry(store, nil, true).Snapshot(now)
-	wantKeys := append(append([]string(nil), wantQuoteKeys...), "geoip_asn", "geoip_country", "geoip_city_ipv4", "geoip_city_ipv6")
+	wantKeys := append(append([]string(nil), wantQuoteKeys[:len(wantQuoteKeys)-1]...), "geoip_asn", "geoip_country", "geoip_city_ipv4", "geoip_city_ipv6", "cve_nvd")
 	if got := healthCheckKeys(withGeoIP); !reflect.DeepEqual(got, wantKeys) {
 		t.Fatalf("GeoIP-enabled check keys = %#v, want %#v", got, wantKeys)
 	}
-	for _, check := range withGeoIP[len(wantQuoteKeys):] {
+	for _, check := range withGeoIP[len(wantQuoteKeys)-1 : len(withGeoIP)-1] {
 		if check.Status != "degraded" || check.Critical {
 			t.Errorf("missing optional GeoIP check = %#v, want non-critical degraded", check)
 		}

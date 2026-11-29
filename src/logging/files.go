@@ -50,6 +50,9 @@ func (l *Logger) writeLocked(kind, line string) error {
 	f.bytes += int64(len(line) + 1)
 	if kind == KindAudit {
 		l.auditPrev = hashLine(line)
+		if err := f.file.Sync(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -72,6 +75,24 @@ func (l *Logger) rotationLoop() {
 			l.mu.Unlock()
 		}
 	}
+}
+
+// RotateDueNow checks configured rotation rules against UTC and rotates files whose schedules are due.
+func (l *Logger) RotateDueNow(now time.Time) error {
+	if l == nil {
+		return nil
+	}
+	now = now.UTC()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for kind, file := range l.files {
+		if rotationDue(file, now) {
+			if err := l.rotateLocked(kind, now); err != nil {
+				return fmt.Errorf("rotate %s log: %w", kind, err)
+			}
+		}
+	}
+	return nil
 }
 
 func rotationDue(f *logFile, now time.Time) bool {

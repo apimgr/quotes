@@ -2,13 +2,16 @@ package service
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/paths"
+	"gopkg.in/yaml.v3"
 )
 
 func configureBackupTestDirectories(t *testing.T) paths.Directories {
@@ -34,11 +37,11 @@ func configureBackupTestDirectories(t *testing.T) paths.Directories {
 }
 
 func TestParseBackupLimitsAndByteSizes(t *testing.T) {
-	limits, err := ParseBackupLimits(config.RestoreConfig{MaxArchiveSize: "12 MiB", MaxExpandedSize: "2G", MaxFileSize: "512kb", MaxFiles: 42, MaxRatio: 8})
+	limits, err := ParseBackupLimits(config.RestoreConfig{MaxArchiveSize: "12 MiB", MaxExpandedSize: "2G", MaxFiles: 42, MaxPathLength: 256})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if limits.ArchiveBytes != 12<<20 || limits.ExpandedBytes != 2<<30 || limits.FileBytes != 512<<10 || limits.Files != 42 || limits.Ratio != 8 {
+	if limits.ArchiveBytes != 12<<20 || limits.ExpandedBytes != 2<<30 || limits.FileBytes != 2<<30 || limits.Files != 42 || limits.PathLength != 256 {
 		t.Fatalf("parsed limits = %#v", limits)
 	}
 	for _, value := range []string{"not-a-size", "-1G", "999999999999999999999999T"} {
@@ -76,12 +79,232 @@ func TestBackupEncryptionRoundTripAndAuthentication(t *testing.T) {
 	if _, err := decryptBackup(ciphertext, "wrong password"); err == nil {
 		t.Fatal("wrong password accepted")
 	}
+	info, err := parseBackupEncryptionHeader(ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !backupPasswordMatches(info, "correct horse") || backupPasswordMatches(info, "wrong password") || backupPasswordMatches(info, "") {
+		t.Fatal("backup password matching did not distinguish the configured password")
+	}
 	if _, err := decryptBackup([]byte("invalid"), "correct horse"); err == nil {
 		t.Fatal("malformed encrypted payload accepted")
 	}
 	ciphertext[len(ciphertext)-1] ^= 0x01
 	if _, err := decryptBackup(ciphertext, "correct horse"); err == nil {
 		t.Fatal("tampered encrypted payload accepted")
+	}
+}
+
+func TestBackupTargetSelectionAndMappingLookup(t *testing.T) {
+	dirs := configureBackupTestDirectories(t)
+	full := filepath.Join(dirs.Backup, "quotes_backup_2025-01-01_000000.tar.gz")
+	daily := filepath.Join(dirs.Backup, "quotes-daily.tar.gz.enc")
+	hourly := filepath.Join(dirs.Backup, "quotes-hourly.tar.gz")
+	for _, path := range []string{full, daily, hourly} {
+		if err := os.WriteFile(path, []byte("archive"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targets, err := BackupTestTargets("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 3 || targets[0] != full || targets[1] != daily || targets[2] != hourly {
+		t.Fatalf("default backup test targets = %v", targets)
+	}
+	if selected, err := BackupTestTargets("named-backup.tar.gz"); err != nil || len(selected) != 1 || selected[0] != "named-backup.tar.gz" {
+		t.Fatalf("explicit backup test target = %v, %v", selected, err)
+	}
+	if selected, err := DefaultRestoreBackup(); err != nil || selected != full {
+		t.Fatalf("default restore backup = %q, %v", selected, err)
+	}
+	total, available, err := DiskSpace(dirs.Backup)
+	if err != nil || total <= 0 || available <= 0 {
+		t.Fatalf("backup volume statistics = %d/%d, %v", total, available, err)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal([]byte("server:\n  mode: production\n"), &document); err != nil {
+		t.Fatal(err)
+	}
+	server := mappingValue(document.Content[0], "server")
+	if mappingValue(server, "mode") == nil || mappingValue(server, "missing") != nil || mappingValue(nil, "mode") != nil {
+		t.Fatal("YAML mapping lookup returned incorrect values")
+	}
+}
+
+func TestHourlyBackupComplianceAndMissingBase(t *testing.T) {
+	dirs := configureBackupTestDirectories(t)
+	if _, err := CreateHourlyIncremental("test", BackupOptions{Compliance: true}); err == nil {
+		t.Fatal("compliance hourly backup accepted an empty encryption password")
+	}
+	path, err := CreateHourlyIncremental("test", BackupOptions{})
+	if err != nil || path != "" {
+		t.Fatalf("hourly backup without a full base = %q, %v", path, err)
+	}
+	if _, err := TestBackup(filepath.Join(dirs.Backup, "missing.tar.gz"), "", BackupLimits{}); err == nil {
+		t.Fatal("missing backup archive was accepted")
+	}
+	if err := ensureBackupDirectory(filepath.Join(dirs.Backup, "created")); err != nil {
+		t.Fatalf("secure backup directory setup failed: %v", err)
+	}
+}
+
+func TestBackupEncryptionHeaderCarriesIncrementalBase(t *testing.T) {
+	ciphertext, err := encryptBackup([]byte("payload"), "correct horse", "quotes_backup_2025-01-01.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := parseBackupEncryptionHeader(ciphertext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.base != "quotes_backup_2025-01-01.tar.gz" || len(info.header) != backupHeaderFixedSize+len(info.base) {
+		t.Fatalf("parsed encrypted header = %#v", info)
+	}
+	for _, tc := range []struct {
+		name   string
+		offset int
+		value  uint32
+	}{
+		{name: "excessive memory", offset: 21, value: 1048576},
+		{name: "excessive iterations", offset: 25, value: 10},
+		{name: "excessive parallelism", offset: 29, value: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corrupt := append([]byte(nil), ciphertext...)
+			binary.BigEndian.PutUint32(corrupt[tc.offset:tc.offset+4], tc.value)
+			if _, err := parseBackupEncryptionHeader(corrupt); err == nil {
+				t.Fatal("unsupported Argon2 parameters were accepted")
+			}
+		})
+	}
+}
+
+func TestBackupDirectoryErrorIncludesContext(t *testing.T) {
+	err := backupDirectoryError("/restricted/backups", os.ErrPermission)
+	for _, expected := range []string{"/restricted/backups", "owner=", "mode=", "running_user=", "permission denied"} {
+		if !strings.Contains(err.Error(), expected) {
+			t.Errorf("backup directory error %q does not include %q", err, expected)
+		}
+	}
+}
+
+func TestDailyBackupCreatesCumulativeIncrementalFromPreviousFull(t *testing.T) {
+	dirs := configureBackupTestDirectories(t)
+	serverConfig := filepath.Join(dirs.Config, "server.yml")
+	dropInDir := filepath.Join(dirs.Config, "yaml.d")
+	if err := os.MkdirAll(dropInDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	removedDropIn := filepath.Join(dropInDir, "removed.yml")
+	if err := os.WriteFile(removedDropIn, []byte("server:\n  debug: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(serverConfig, []byte("server:\n  mode: first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := BackupOptions{Retention: config.BackupRetentionConfig{MaxBackups: 1, MaxTotalSize: "0"}, Limits: defaultBackupLimits(), DiskThreshold: 100}
+	first, err := CreateDailyBackupSet("test-version", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(serverConfig, []byte("server:\n  mode: second\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(removedDropIn); err != nil {
+		t.Fatal(err)
+	}
+	second, err := CreateDailyBackupSet("test-version", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("daily full backup overwrote an existing full archive")
+	}
+	daily := filepath.Join(dirs.Backup, "quotes-daily.tar.gz")
+	manifest, err := VerifyBackup(daily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Type != "incremental" || manifest.BaseBackup != filepath.Base(first) || len(manifest.Files) != 1 || manifest.Files[0].Path != "server.yml" {
+		t.Fatalf("daily incremental manifest = %#v", manifest)
+	}
+	if len(manifest.Deleted) != 1 || manifest.Deleted[0] != "yaml.d/removed.yml" {
+		t.Fatalf("daily incremental deletions = %#v", manifest.Deleted)
+	}
+	if err := os.WriteFile(removedDropIn, []byte("server:\n  debug: stale\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldStdin := os.Stdin
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteString("yes\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = reader
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = reader.Close()
+	})
+	if err := RestoreBackupAuthorizedWithPasswordAndLimits(daily, true, "", defaultBackupLimits()); err != nil {
+		t.Fatalf("restore daily incremental: %v", err)
+	}
+	restored, err := os.ReadFile(serverConfig)
+	if err != nil || !bytes.Contains(restored, []byte("mode: second")) {
+		t.Fatalf("restored configuration = %q, %v", restored, err)
+	}
+	if _, err := os.Stat(removedDropIn); !os.IsNotExist(err) {
+		t.Fatalf("deleted drop-in still exists after incremental restore: %v", err)
+	}
+}
+
+func TestCleanupFailedBackupFilesPreservesValidArchives(t *testing.T) {
+	directory := t.TempDir()
+	valid := filepath.Join(directory, "quotes_backup_2026-01-01.tar.gz")
+	partial := filepath.Join(directory, ".quotes-backup-abcd.tmp")
+	for _, path := range []string{valid, partial} {
+		if err := os.WriteFile(path, []byte("contents"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupFailedBackupFiles(directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(valid); err != nil {
+		t.Fatalf("valid backup was removed: %v", err)
+	}
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Fatalf("partial backup remains, stat error = %v", err)
+	}
+}
+
+func TestCollectBackupFilesIncludesSecurityKeyState(t *testing.T) {
+	dirs := configureBackupTestDirectories(t)
+	securityDir := filepath.Join(dirs.Config, "security")
+	if err := os.MkdirAll(securityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(securityDir, "keyservers.state"), []byte("state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := collectBackupFiles(dirs, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, filename := range files {
+		if filename == "security/keyservers.state" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("backup files omit PGP keyserver state: %v", files)
 	}
 }
 
@@ -208,5 +431,22 @@ func TestBackupRetentionSelectsCalendarSnapshotsAndPrunesOldFiles(t *testing.T) 
 	}
 	if got := backupDate(filepath.Join(directory, "quotes_backup_2024-03-01.tar.gz"), time.Time{}); got.Format("2006-01-02") != "2024-03-01" {
 		t.Fatalf("backupDate() = %s", got)
+	}
+}
+
+func TestBackupSizeCapAcceptsDocumentedSizeUnits(t *testing.T) {
+	directory := t.TempDir()
+	for _, test := range []struct {
+		value string
+		want  int64
+	}{
+		{value: "1.5 MB", want: 1572864},
+		{value: "2 GiB", want: 2 << 30},
+		{value: "4096", want: 4096},
+	} {
+		got, err := parseBackupSizeCap(test.value, directory)
+		if err != nil || got != test.want {
+			t.Errorf("parseBackupSizeCap(%q) = %d, %v; want %d", test.value, got, err, test.want)
+		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -23,17 +24,21 @@ import (
 )
 
 const (
-	publicFilename  = "pgp.pub.asc"
-	privateFilename = "pgp.priv.asc.enc"
-	privateMagic    = "QPGP\x01"
-	maxPrivateSize  = 1 << 20
-	maxReportSize   = 1 << 20
-	maxPublicSize   = 16 << 10
+	publicFilename         = "pgp.pub.asc"
+	privateFilename        = "pgp.priv.asc.enc"
+	stagedPublicFilename   = "pgp.pub.asc.new"
+	stagedPrivateFilename  = "pgp.priv.asc.enc.new"
+	retiredPrivateFilename = "pgp.priv.old.asc.enc"
+	privateMagic           = "QPGP\x01"
+	maxPrivateSize         = 1 << 20
+	maxReportSize          = 1 << 20
+	maxPublicSize          = 16 << 10
 )
 
 var (
-	ErrKeyExists = errors.New("security PGP keypair already exists")
-	ErrNoKey     = errors.New("security PGP keypair does not exist")
+	ErrKeyExists        = errors.New("security PGP keypair already exists")
+	ErrNoKey            = errors.New("security PGP keypair does not exist")
+	ErrIdentityMismatch = errors.New("imported key identity does not match the expected project identity")
 )
 
 // Metadata describes the public identity and validity interval of the keypair.
@@ -46,8 +51,11 @@ type Metadata struct {
 // Manager stores an OpenPGP keypair encrypted with key material derived from
 // the installation secret.
 type Manager struct {
-	directory string
-	secret    []byte
+	directory      string
+	secret         []byte
+	secretMu       sync.RWMutex
+	secretProvider func() ([]byte, error)
+	publishMu      sync.Mutex
 }
 
 // New creates a manager for a project security key directory.
@@ -67,8 +75,46 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
+	m.secretMu.Lock()
+	defer m.secretMu.Unlock()
 	clear(m.secret)
 	m.secret = nil
+	m.secretProvider = nil
+}
+
+// SetSecretProvider lets a live manager use the current database secret after
+// an authorized installation-secret rotation.
+func (m *Manager) SetSecretProvider(provider func() ([]byte, error)) {
+	if m == nil {
+		return
+	}
+	m.secretMu.Lock()
+	m.secretProvider = provider
+	m.secretMu.Unlock()
+}
+
+func (m *Manager) currentSecret() ([]byte, error) {
+	m.secretMu.RLock()
+	provider := m.secretProvider
+	secret := bytes.Clone(m.secret)
+	m.secretMu.RUnlock()
+	if provider == nil {
+		if len(secret) != 32 {
+			clear(secret)
+			return nil, errors.New("installation secret is unavailable")
+		}
+		return secret, nil
+	}
+	clear(secret)
+	secret, err := provider()
+	if err != nil {
+		return nil, err
+	}
+	if len(secret) != 32 {
+		clear(secret)
+		return nil, errors.New("installation secret is unavailable")
+	}
+	return secret, nil
 }
 
 // Generate creates the project's Ed25519/Curve25519 keypair and persists it.
@@ -289,7 +335,7 @@ func (m *Manager) ImportPrivate(armoredPrivate []byte, appName, email string, al
 		return Metadata{}, errors.New("imported key has no valid encryption key")
 	}
 	if !hasExpectedIdentity(entity, appName, email) && !allowIdentityMismatch {
-		return Metadata{}, errors.New("imported key identity does not match the expected project identity")
+		return Metadata{}, ErrIdentityMismatch
 	}
 	publicASCII, err := serializePublic(entity)
 	if err != nil {
@@ -408,7 +454,12 @@ func (m *Manager) DecryptReport(armoredMessage []byte) ([]byte, error) {
 }
 
 func (m *Manager) encrypt(plaintext []byte) ([]byte, error) {
-	key, err := deriveKey(m.secret)
+	secret, err := m.currentSecret()
+	if err != nil {
+		return nil, err
+	}
+	defer clear(secret)
+	key, err := deriveKey(secret)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +486,12 @@ func (m *Manager) decrypt(encrypted []byte) ([]byte, error) {
 	if len(encrypted) < len(privateMagic)+12+16 || string(encrypted[:len(privateMagic)]) != privateMagic {
 		return nil, errors.New("encrypted private key has an invalid header")
 	}
-	key, err := deriveKey(m.secret)
+	secret, err := m.currentSecret()
+	if err != nil {
+		return nil, err
+	}
+	defer clear(secret)
+	key, err := deriveKey(secret)
 	if err != nil {
 		return nil, err
 	}

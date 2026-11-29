@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +19,8 @@ import (
 
 	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/database"
+	"github.com/apimgr/quotes/src/logging"
+	"github.com/apimgr/quotes/src/securitypgp"
 )
 
 func TestRunVersion(t *testing.T) {
@@ -39,6 +43,210 @@ func TestRunVersion(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), filepath.Base(os.Args[0])+" "+Version+" ("+CommitID+")") || !strings.Contains(output.String(), "Built: "+BuildDate) || !strings.Contains(output.String(), "OS/Arch: ") {
 		t.Fatalf("version output missing build information: %s", output.String())
+	}
+}
+
+func TestPrivateKeyExportAuditIsRateLimitedByOperator(t *testing.T) {
+	store, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := recordPrivateKeyExport(context.Background(), store, "operator", "incident response", "A1B2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPrivateKeyExport(context.Background(), store, "operator", "second export", "A1B2"); err == nil {
+		t.Fatal("second private-key export for the same operator within an hour was accepted")
+	}
+	if err := recordPrivateKeyExport(context.Background(), store, "another-operator", "incident response", "A1B2"); err != nil {
+		t.Fatalf("separate operator was rate limited: %v", err)
+	}
+	reader, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := reader.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='security.private_key_exported'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("private-key export audit entries = %d, want 2", count)
+	}
+}
+
+func TestPGPKeyserverStatusIsPersistedWithPublicationTime(t *testing.T) {
+	store, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := recordPGPKeyserverStatuses(context.Background(), store, []securitypgp.PublishResult{{Host: "keys.example.test", Fingerprint: "A1B2", Status: "published", Attempts: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encoded string
+	if err := reader.QueryRow(`SELECT value FROM security_pgp_metadata WHERE key='pgp.keyservers_published'`).Scan(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	var statuses map[string]map[string]pgpKeyserverStatus
+	if err := json.Unmarshal([]byte(encoded), &statuses); err != nil {
+		t.Fatal(err)
+	}
+	status := statuses["A1B2"]["keys.example.test"]
+	if status.Status != "published" || status.Attempts != 1 || status.PublishedAt.IsZero() || status.UpdatedAt.IsZero() {
+		t.Fatalf("stored keyserver status = %+v", status)
+	}
+}
+
+func TestDNSValidationStateClearsAfterCredentialChanges(t *testing.T) {
+	store, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	credentials := map[string]string{"CF_DNS_API_TOKEN": "first-value"}
+	if err := syncDNSValidationState(ctx, store, "cloudflare", credentials); err != nil {
+		t.Fatal(err)
+	}
+	if err := markDNSCredentialValidated(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDNSValidationState(ctx, store, "cloudflare", credentials); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var validatedAt string
+	if err := reader.QueryRow(`SELECT value FROM app_secrets WHERE name='dns_validated_at'`).Scan(&validatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if validatedAt == "" {
+		t.Fatal("unchanged credentials unexpectedly cleared validation time")
+	}
+	credentials["CF_DNS_API_TOKEN"] = "second-value"
+	if err := syncDNSValidationState(ctx, store, "cloudflare", credentials); err != nil {
+		t.Fatal(err)
+	}
+	reader, err = store.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := reader.QueryRow(`SELECT COUNT(*) FROM app_secrets WHERE name='dns_validated_at'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("credential validation row count after a value change = %d, want 0", count)
+	}
+}
+
+func TestLoggingConfigMapsEveryLogKindAndDefault(t *testing.T) {
+	cfg := config.LoggingConfig{
+		Level:    "warn",
+		Defaults: config.LogPolicyConfig{Custom: "{message}", Rotate: "daily", Keep: "7d"},
+		Access:   config.LogKindConfig{Enabled: true, Filename: "http.log", Format: "json", Custom: "{path}", Rotate: "weekly", Keep: "4", Compress: true},
+		Server:   config.LogKindConfig{Enabled: true, Filename: "application.log", Format: "text"},
+		Error:    config.LogKindConfig{Enabled: true},
+		Audit:    config.LogKindConfig{Enabled: true, Format: "json"},
+		Security: config.LogKindConfig{Enabled: true, Format: "cef"},
+		Debug:    config.LogKindConfig{Enabled: true},
+	}
+	logDirectory := filepath.Join(t.TempDir(), "logs")
+	got := loggingConfig(cfg, logDirectory, "quotes.example.test")
+	if got.Directory != logDirectory || got.ProjectName != "quotes" || got.Hostname != "quotes.example.test" || got.Level != "warn" {
+		t.Fatalf("logging identity/configuration = %+v", got)
+	}
+	if got.Defaults.Custom != "{message}" || got.Defaults.Rotate != "daily" || got.Defaults.Keep != "7d" {
+		t.Fatalf("logging defaults = %+v", got.Defaults)
+	}
+	if len(got.Logs) != 6 {
+		t.Fatalf("configured log kinds = %d", len(got.Logs))
+	}
+	access := got.Logs[logging.KindAccess]
+	if access.Enabled == nil || !*access.Enabled || access.Filename != "http.log" || access.Format != "json" || access.Custom != "{path}" || access.Rotate != "weekly" || access.Keep != "4" || !access.Compress {
+		t.Fatalf("access log mapping = %+v", access)
+	}
+	if got.Logs[logging.KindServer].Filename != "application.log" || got.Logs[logging.KindAudit].Format != "json" || got.Logs[logging.KindSecurity].Format != "cef" {
+		t.Fatalf("per-kind logging overrides missing: %+v", got.Logs)
+	}
+}
+
+func TestLocalServiceStateTranslationAndFallback(t *testing.T) {
+	for _, test := range []struct{ value, key string }{
+		{"installed", "installed"}, {"not installed", "not_installed"}, {"running", "running"},
+		{"stopped", "stopped"}, {"enabled", "enabled"}, {"disabled", "disabled"},
+	} {
+		if got, want := localServiceState(test.value), serverCLIText("cli.server.service_state."+test.key, nil); got != want {
+			t.Errorf("localServiceState(%q) = %q, want %q", test.value, got, want)
+		}
+	}
+	if got := localServiceState("custom-state"); got != "custom-state" {
+		t.Fatalf("unknown service state = %q", got)
+	}
+}
+
+func TestBlocklistConfigAndInitialUpdateDetection(t *testing.T) {
+	disabled := false
+	sourceConfig := config.BlocklistsConfig{Enabled: true, AutoUpdate: true, ExtraSources: []config.BlocklistSourceConfig{
+		{ID: "default_enabled", Type: "ip", URL: "https://lists.example.test/default"},
+		{ID: "disabled_source", Type: "domain", URL: "https://lists.example.test/disabled", Enabled: &disabled},
+	}}
+	converted := blocklistConfigFromServer(sourceConfig)
+	if !converted.Enabled || !converted.AutoUpdate || len(converted.ExtraSources) != 2 || !converted.ExtraSources[0].Enabled || converted.ExtraSources[1].Enabled {
+		t.Fatalf("blocklist config conversion = %+v", converted)
+	}
+	directory := t.TempDir()
+	if !blocklistsNeedInitialUpdate(directory, converted) {
+		t.Fatal("missing built-in and configured lists did not request an initial update")
+	}
+	for _, filename := range []string{"firehol_level1.txt", "firehol_level1.last_updated", "default_enabled.txt", "default_enabled.last_updated"} {
+		if err := os.WriteFile(filepath.Join(directory, filename), []byte("present"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if blocklistsNeedInitialUpdate(directory, converted) {
+		t.Fatal("complete active sources requested an initial update")
+	}
+	if blocklistsNeedInitialUpdate(directory, blocklistConfigFromServer(config.BlocklistsConfig{ExtraSources: []config.BlocklistSourceConfig{{ID: "disabled_source", Enabled: &disabled}}})) {
+		t.Fatal("disabled source triggered an initial update")
+	}
+}
+
+func TestCleanupOldLogArchivesRemovesOnlyExpiredArchives(t *testing.T) {
+	directory := t.TempDir()
+	files := []string{
+		"server.2000-01-01T000000Z.gz",
+		"server." + time.Now().UTC().Format("2006-01-02T150405Z") + ".gz",
+		"server.not-a-date.gz",
+		"server.log",
+	}
+	for _, filename := range files {
+		if err := os.WriteFile(filepath.Join(directory, filename), []byte("archive"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(directory, "server.2000-01-01T000000Z"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupOldLogArchives(directory, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(directory, files[0])); !os.IsNotExist(err) {
+		t.Fatalf("expired archive remains: %v", err)
+	}
+	for _, filename := range files[1:] {
+		if _, err := os.Stat(filepath.Join(directory, filename)); err != nil {
+			t.Errorf("non-expired or non-archive file %q was removed: %v", filename, err)
+		}
+	}
+	if err := cleanupOldLogArchives(filepath.Join(directory, "missing"), 0); err != nil {
+		t.Fatalf("missing archive directory error = %v", err)
 	}
 }
 
@@ -143,6 +351,30 @@ func TestResolveListenSettingsPrecedence(t *testing.T) {
 			address, port, generated := resolveListenSettings(test.configAddress, test.configPort, test.flagAddress, test.flagPort, test.envAddress, test.envPort)
 			if address != test.wantAddress || port != test.wantPort || generated != test.wantGeneratedPort {
 				t.Fatalf("resolveListenSettings() = (%q, %q, %t), want (%q, %q, %t)", address, port, generated, test.wantAddress, test.wantPort, test.wantGeneratedPort)
+			}
+		})
+	}
+}
+
+func TestParseServerPorts(t *testing.T) {
+	tests := []struct {
+		name, configured    string
+		ssl                 bool
+		wantHTTP, wantHTTPS string
+		wantError           bool
+	}{
+		{name: "HTTP only", configured: "64580", wantHTTP: "64580"},
+		{name: "HTTPS special port", configured: "443", wantHTTPS: "443"},
+		{name: "SSL override", configured: "8443", ssl: true, wantHTTPS: "8443"},
+		{name: "dual port", configured: "80,443", wantHTTP: "80", wantHTTPS: "443"},
+		{name: "too many ports", configured: "80,443,8443", wantError: true},
+		{name: "empty dual port", configured: "80,", wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			httpPort, httpsPort, err := parseServerPorts(test.configured, test.ssl)
+			if (err != nil) != test.wantError || httpPort != test.wantHTTP || httpsPort != test.wantHTTPS {
+				t.Fatalf("parseServerPorts(%q, %v) = (%q, %q, %v)", test.configured, test.ssl, httpPort, httpsPort, err)
 			}
 		})
 	}

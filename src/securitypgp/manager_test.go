@@ -68,6 +68,29 @@ func TestGenerateExportLoadAndDelete(t *testing.T) {
 	}
 }
 
+func TestManagerSecretProviderUpdatesAndValidates(t *testing.T) {
+	manager, err := New(t.TempDir(), bytes.Repeat([]byte{0x41}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	manager.SetSecretProvider(func() ([]byte, error) { return bytes.Repeat([]byte{0x42}, 32), nil })
+	secret, err := manager.currentSecret()
+	if err != nil || !bytes.Equal(secret, bytes.Repeat([]byte{0x42}, 32)) {
+		t.Fatalf("provided installation secret = %x, %v", secret, err)
+	}
+	clear(secret)
+	manager.SetSecretProvider(func() ([]byte, error) { return nil, errors.New("database unavailable") })
+	if _, err := manager.currentSecret(); err == nil {
+		t.Fatal("secret provider failure was ignored")
+	}
+	manager.SetSecretProvider(func() ([]byte, error) { return []byte("short"), nil })
+	if _, err := manager.currentSecret(); err == nil {
+		t.Fatal("invalid installation secret length was accepted")
+	}
+	(*Manager)(nil).SetSecretProvider(nil)
+}
+
 func TestPrivateKeyRequiresInstallationSecretAndAuthentication(t *testing.T) {
 	directory := t.TempDir()
 	secret := bytes.Repeat([]byte{0x42}, 32)

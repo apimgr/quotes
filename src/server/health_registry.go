@@ -8,8 +8,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apimgr/quotes/src/blocklists"
 	"github.com/apimgr/quotes/src/catalog"
+	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/geoip"
+	"github.com/apimgr/quotes/src/vulndb"
 )
 
 const healthDatasetRefresh = time.Minute
@@ -88,7 +91,7 @@ func (registry *healthRegistry) Snapshot(now time.Time) []healthDatasetCheck {
 	return append([]healthDatasetCheck(nil), checks...)
 }
 
-func buildApplicationHealthRegistry(store *catalog.Catalog, geoManager *geoip.Manager, geoEnabled bool) *healthRegistry {
+func buildApplicationHealthRegistry(store *catalog.Catalog, geoManager *geoip.Manager, geoEnabled bool, optional ...any) *healthRegistry {
 	registry := newHealthRegistry()
 	for _, category := range catalog.Names() {
 		category := category
@@ -121,7 +124,53 @@ func buildApplicationHealthRegistry(store *catalog.Catalog, geoManager *geoip.Ma
 			})
 		}
 	}
+	var blocklistManager *blocklists.Manager
+	var blocklistConfig config.BlocklistsConfig
+	var vulnerabilityDB *vulndb.Manager
+	if len(optional) > 0 {
+		blocklistManager, _ = optional[0].(*blocklists.Manager)
+	}
+	if len(optional) > 1 {
+		blocklistConfig, _ = optional[1].(config.BlocklistsConfig)
+	}
+	if len(optional) > 2 {
+		vulnerabilityDB, _ = optional[2].(*vulndb.Manager)
+	}
+	if blocklistConfig.Enabled {
+		checks := []blocklists.Health(nil)
+		if blocklistManager != nil {
+			checks = blocklistManager.HealthForSources(blocklists.Config{Enabled: true, ExtraSources: blocklistSources(blocklistConfig)}, time.Now())
+		} else {
+			for _, source := range blocklistConfig.ExtraSources {
+				if source.Enabled == nil || *source.Enabled {
+					checks = append(checks, blocklists.Health{Name: "blocklist_" + source.ID, Status: "degraded"})
+				}
+			}
+			checks = append(checks, blocklists.Health{Name: "blocklist_firehol_level1", Status: "degraded"})
+		}
+		for _, check := range checks {
+			check := check
+			registry.Register(check.Name, false, func() string { return check.Status })
+		}
+	}
+	if vulnerabilityDB != nil {
+		for _, check := range vulnerabilityDB.Health(time.Now()) {
+			check := check
+			registry.Register(check.Name, false, func() string { return check.Status })
+		}
+	} else {
+		registry.Register("cve_nvd", false, func() string { return "error" })
+	}
 	return registry
+}
+
+func blocklistSources(cfg config.BlocklistsConfig) []blocklists.Source {
+	sources := make([]blocklists.Source, 0, len(cfg.ExtraSources))
+	for _, source := range cfg.ExtraSources {
+		enabled := source.Enabled == nil || *source.Enabled
+		sources = append(sources, blocklists.Source{ID: source.ID, Type: blocklists.EntryType(source.Type), URL: source.URL, Enabled: enabled})
+	}
+	return sources
 }
 
 func healthDatasetStatus(registry *healthRegistry, now time.Time) (checks []healthDatasetCheck, degraded, unhealthy bool) {

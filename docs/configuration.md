@@ -23,7 +23,7 @@ The configuration directory contains `server.yml`, `yaml.d/` area files, and `se
 | `yaml.d/notifications.yml` | `server.notifications` |
 | `yaml.d/tor.yml` | `server.tor`, top-level `tor` |
 | `yaml.d/i2p.yml` | `server.i2p` |
-| `yaml.d/maintenance.yml` | `server.maintenance`, `server.scheduler`, `server.update`, `server.auto_update`, `server.backup`, `server.restore`, top-level `cli` |
+| `yaml.d/maintenance.yml` | `server.maintenance`, `server.scheduler`, `server.update`, `server.backup`, `server.restore`, top-level `cli` |
 | `yaml.d/app.yml` | Other project-defined sections |
 
 The merge accepts these sections in any YAML file, but the table is the canonical location. Existing area sections in `server.yml` are honored and automatically migrated on startup. Before moving values, migration creates a `server.yml.bak`; it writes area files atomically and then rewrites `server.yml`. If the configuration directory is read-only, migration is skipped with a warning and the merged settings remain usable.
@@ -61,6 +61,9 @@ server:
     self_healing:
       retry_interval: 30s
       max_attempts: 0
+    cleanup:
+      disk_threshold: 90
+      log_retention_days: 7
     notify:
       on_enter: true
       on_exit: true
@@ -69,6 +72,18 @@ server:
 `max_attempts: 0` retries indefinitely. A positive value stops retrying when that many attempts fail; health then reports `exhausted: true` and an operator must fix the underlying issue and restart the service. The health object includes the failure reason, safe operator guidance, maintenance start time, attempt count, and last and next retry timestamps.
 
 `notify.on_enter` and `notify.on_exit` control the corresponding email notices. Notices go to `server.contact.admin.email` only when SMTP is enabled. Reaching the retry limit sends one operator-action notice when SMTP is enabled, regardless of those two toggles.
+
+`cleanup.disk_threshold` defaults to `90`; scheduled backups skip when the disk exceeds it or has less than twice the newest full archive's size available. The `disk_check` task uses `server.notifications.disk_low.threshold_percent` (default `85`) for low-space notices. Backup startup verifies the selected directory is writable and removes only temporary or explicitly incomplete files left by a failed run.
+
+## Backup and restore
+
+The scheduler creates a verified full backup and a cumulative daily incremental at 02:00; the first run creates only the full. The optional hourly incremental task is disabled by default. Rolling incrementals use `quotes-daily.tar.gz[.enc]` and `quotes-hourly.tar.gz[.enc]`, each based directly on a full archive. Retention protects each incremental and its full base, and the size cap never removes a protected restore set.
+
+Run `quotes --maintenance backup [file]` for a manual full backup, `quotes --maintenance backup test [file]` to verify a named archive or the newest full plus the active incrementals, and `quotes --maintenance restore [backup-file]` to restore a selected archive or the newest full. Restoring an incremental applies its named full base, changed files, and deletions. Restore is operator-only and requires the confirmation prompt.
+
+Set `server.backup.encryption_password` in `secrets.yml` to encrypt archives. Encryption uses the `BKUP1` authenticated header and AES-256-GCM; with a password, archive files use `.tar.gz.enc`. Restore and backup testing read `QUOTES_BACKUP_PASSWORD` when set, otherwise they prompt on a terminal. The password is never stored in the backup. Compliance mode blocks backup creation until the password is configured.
+
+Restore limits default to a 20 GB archive, 50 GB combined expanded content, 1,000,000 files, and 4,096 bytes per path. Configure them under `server.restore` in `yaml.d/maintenance.yml`.
 
 Only `*.yml` and `*.yaml` regular files are loaded (internal symlinks are allowed). Hidden files, backups, other extensions, and subdirectories are ignored. Files `server.yml`, `secrets.yml`, and every drop-in use mode `0600`; `yaml.d/` uses `0700`. The server corrects modes at startup. A drop-in that remains group/world writable is ignored and logged. The watcher reloads `server.yml`, `yaml.d/`, `secrets.yml`, and `assets/`; invalid individual values fall back to defaults, and an unparseable file keeps its last good copy.
 
@@ -112,9 +127,9 @@ server:
 
 The server chooses and persists an available port in the 64000–64999 range when no port is configured or supplied at runtime; application containers default to port 80. At every startup, `--port` overrides `PORT`, which overrides the saved `server.port`; `--address` overrides `LISTEN`, which overrides the saved `server.address`. These runtime listener values are not written to `server.yml`. `server.address` is the bind address; `server.fqdn` is the public hostname. `server.baseurl` is the URL path prefix, default `/`. Trusted reverse-proxy headers are honored only from trusted peers. Configure additional proxy IPs/CIDRs under `server.trusted_proxies.additional`; do not trust forwarded headers from arbitrary clients.
 
-SQLite is local and creates its database under the data directory. For remote Turso/libsql, configure `server.database.driver: libsql` and the connection URL; put its auth token in `secrets.yml` as `server.database.token`. Cache supports the configured local or remote backend. Database and cache connection environment variables seed first-run configuration only; later changes belong in files.
+SQLite is local and creates its database under the data directory. For remote Turso/libsql, configure `server.database.driver: libsql` and the connection URL; put its auth token in `secrets.yml` as `server.database.token`. Cache supports the configured local or remote backend. Rate limits use `server.db` by default; Valkey or Redis moves active counters to the shared cache while mirroring a recovery snapshot to `server.db`. If the shared cache becomes unavailable, the process uses memory counters seeded from that snapshot and flushes them every 30 seconds and at shutdown. Database and cache connection environment variables seed first-run configuration only; later changes belong in files.
 
-TLS listener settings are `server.ssl.enabled`, `server.ssl.cert`, `server.ssl.key`, and `server.ssl.min_version`; certificate and key paths refer to operator-managed files. ACME settings live under `server.ssl.letsencrypt`; the ACME client reads updated values at its next issuance or renewal. Request limits and response compression are configured in `yaml.d/security.yml` and `yaml.d/web.yml`, respectively. The settings index below lists every supported key and built-in default. Proxy trust applies only to explicitly trusted peers; changes to listener settings require a restart, while reloadable settings are watched.
+TLS listener settings are `server.ssl.enabled`, `server.ssl.cert`, `server.ssl.key`, and `server.ssl.min_version`; certificate and key paths refer to operator-managed files. A single `server.port` with SSL enabled serves HTTPS on that port, port `443` automatically enables HTTPS, and a quoted pair such as `"80,443"` starts HTTP and HTTPS listeners. Let's Encrypt supports HTTP-01, TLS-ALPN-01, and DNS-01 challenges; `staging: true` selects the staging directory. Set the host in `server.fqdn` or `DOMAIN`. For DNS-01, set `server.ssl.letsencrypt.dns_provider` to any lego DNS provider name and configure `dns_credentials` as one flat map from lego environment variable names to values. Values are moved to `secrets.yml`, encrypted at rest, and removed from input YAML. The credentials are validated at startup and before ACME requests; `server.db` stores the time of the last successful issuance or renewal and clears it when provider credentials change. The client checks managed certificates in its daily `ssl_renewal` task. Request limits and response compression are configured in `yaml.d/security.yml` and `yaml.d/web.yml`, respectively. The settings index below lists every supported key and built-in default. Proxy trust applies only to explicitly trusted peers; changes to listener settings require a restart, while reloadable settings are watched.
 
 ## Environment and command-line overrides
 
@@ -294,11 +309,13 @@ Metrics require per-service bearer tokens by default. Setting `server.metrics.au
 | `server.backup.retention.keep_monthly` | `int` | `0` |
 | `server.backup.retention.keep_yearly` | `int` | `0` |
 | `server.backup.retention.max_total_size` | `string` | `10%` |
-| `server.restore.max_archive_size` | `string` | `1G` |
-| `server.restore.max_expanded_size` | `string` | `4G` |
-| `server.restore.max_files` | `int` | `10000` |
-| `server.restore.max_file_size` | `string` | `512M` |
-| `server.restore.max_ratio` | `int` | `100` |
+| `server.maintenance.cleanup.disk_threshold` | `int` | `90` |
+| `server.maintenance.cleanup.log_retention_days` | `int` | `7` |
+| `server.notifications.disk_low.threshold_percent` | `int` | `85` |
+| `server.restore.max_archive_size` | `string` | `20GB` |
+| `server.restore.max_expanded_size` | `string` | `50GB` |
+| `server.restore.max_files` | `int` | `1000000` |
+| `server.restore.max_path_length` | `int` | `4096` |
 | `server.compliance.gdpr` | `bool` | `false` |
 | `server.compliance.ccpa` | `bool` | `false` |
 | `server.compliance.hipaa` | `bool` | `false` |
@@ -350,7 +367,8 @@ Metrics require per-service bearer tokens by default. Setting `server.metrics.au
 | `server.pages.contact.captcha_secret_key` | `string` | `empty` |
 | `server.ssl.cert` | `string` | `empty` |
 | `server.ssl.key` | `string` | `empty` |
-| `server.ssl.letsencrypt.dns_credentials` | `string` | `empty` |
+| `server.ssl.letsencrypt.dns_provider` | `string` | `empty` |
+| `server.ssl.letsencrypt.dns_credentials` | `map[string]string` | `empty` |
 | `server.metrics.enabled` | `bool` | `true` |
 | `server.metrics.root.enabled` | `bool` | `true` |
 | `server.metrics.auth.allow_unauthenticated` | `bool` | `false` |

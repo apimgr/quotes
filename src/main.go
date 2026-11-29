@@ -3,7 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,6 +27,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/apimgr/quotes/src/blocklists"
 	"github.com/apimgr/quotes/src/catalog"
 	"github.com/apimgr/quotes/src/common/i18n"
 	"github.com/apimgr/quotes/src/config"
@@ -34,9 +40,12 @@ import (
 	owners "github.com/apimgr/quotes/src/owner"
 	"github.com/apimgr/quotes/src/paths"
 	"github.com/apimgr/quotes/src/scheduler"
+	"github.com/apimgr/quotes/src/securitypgp"
 	httpapp "github.com/apimgr/quotes/src/server"
 	"github.com/apimgr/quotes/src/server/metrics"
 	"github.com/apimgr/quotes/src/service"
+	sslmanager "github.com/apimgr/quotes/src/ssl"
+	"github.com/apimgr/quotes/src/vulndb"
 	"gopkg.in/yaml.v3"
 )
 
@@ -52,6 +61,60 @@ func serverCLIError(key string, values map[string]string, cause error) error {
 		return fmt.Errorf("%s: %w", message, cause)
 	}
 	return errors.New(message)
+}
+
+func blocklistConfigFromServer(source config.BlocklistsConfig) blocklists.Config {
+	result := blocklists.Config{Enabled: source.Enabled, AutoUpdate: source.AutoUpdate, ExtraSources: make([]blocklists.Source, 0, len(source.ExtraSources))}
+	for _, item := range source.ExtraSources {
+		enabled := item.Enabled == nil || *item.Enabled
+		result.ExtraSources = append(result.ExtraSources, blocklists.Source{ID: item.ID, Type: blocklists.EntryType(item.Type), URL: item.URL, Enabled: enabled})
+	}
+	return result
+}
+
+func blocklistsNeedInitialUpdate(directory string, cfg blocklists.Config) bool {
+	sources := []blocklists.Source{{ID: blocklists.BuiltinID, Enabled: true}}
+	sources = append(sources, cfg.ExtraSources...)
+	for _, source := range sources {
+		if !source.Enabled {
+			continue
+		}
+		for _, filename := range []string{source.ID + ".txt", source.ID + ".last_updated"} {
+			if _, err := os.Stat(filepath.Join(directory, filename)); os.IsNotExist(err) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cleanupOldLogArchives(directory string, retentionDays int) error {
+	if retentionDays < 1 {
+		retentionDays = 7
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := strings.TrimSuffix(entry.Name(), ".gz")
+		separator := strings.LastIndex(name, ".")
+		if separator < 0 {
+			continue
+		}
+		stamp, err := time.Parse("2006-01-02T150405Z", name[separator+1:])
+		if err != nil || !stamp.Before(cutoff) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(directory, entry.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove expired log archive %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
 }
 
 func languageFromCLIArgs(args []string) string {
@@ -365,6 +428,7 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	if err := mode.Configure(*modeName, modeSet, cfg.Server.Mode, *debug, debugSet); err != nil {
 		return serverCLIError("configure_mode", nil, err)
 	}
+	logging.BufferAuditUntilMirror()
 	logger, err := logging.Open(loggingConfig(cfg.Server.Logging, dirs.Logs, cfg.Server.FQDN))
 	if err != nil {
 		return serverCLIError("open_logs", nil, err)
@@ -394,6 +458,16 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	if listenPort == "" {
 		listenPort = paths.DefaultPort()
 	}
+	httpPort, httpsPort, err := parseServerPorts(listenPort, cfg.Server.SSL.Enabled)
+	if err != nil {
+		return serverCLIError("invalid_port", nil, err)
+	}
+	if httpsPort != "" {
+		cfg.Server.SSL.Enabled = true
+	}
+	if httpPort == "" && httpsPort == "443" && cfg.Server.SSL.LetsEncrypt.Enabled {
+		cfg.Server.SSL.LetsEncrypt.Challenge = "tls-alpn-01"
+	}
 	if generatedPort {
 		cfg.Server.Port = listenPort
 		if err := config.Save(); err != nil {
@@ -420,18 +494,27 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 			return nil
 		}
 	}
-	if strings.Contains(listenPort, ":") {
-		return serverCLIError("invalid_port", nil, nil)
+	listenerPort := httpPort
+	if listenerPort == "" {
+		listenerPort = httpsPort
 	}
-	if err := validateListenAddress(listenAddress, listenPort); err != nil {
-		return serverCLIError("invalid_listen_address", nil, err)
+	ports := []string{listenerPort}
+	if httpPort != "" && httpsPort != "" {
+		ports = []string{httpPort, httpsPort}
 	}
-	portNumber, _ := strconv.Atoi(listenPort)
-	if portNumber < 1024 && !service.IsElevated() {
-		if !service.CanEscalate() {
-			return serverCLIError("privileged_port", map[string]string{"port": listenPort}, nil)
+	needsElevation := false
+	for _, candidate := range ports {
+		if err := validateListenAddress(listenAddress, candidate); err != nil {
+			return serverCLIError("invalid_listen_address", nil, err)
 		}
-		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.elevation_prompt", map[string]string{"port": listenPort}))
+		portNumber, _ := strconv.Atoi(candidate)
+		needsElevation = needsElevation || portNumber < 1024
+	}
+	if needsElevation && !service.IsElevated() {
+		if !service.CanEscalate() {
+			return serverCLIError("privileged_port", map[string]string{"port": strings.Join(ports, ",")}, nil)
+		}
+		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.elevation_prompt", map[string]string{"port": strings.Join(ports, ",")}))
 		if !confirmYes() {
 			return serverCLIError("elevation_declined", nil, nil)
 		}
@@ -444,11 +527,26 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	if err != nil {
 		return serverCLIError("load_quote_catalog", nil, err)
 	}
+	var sslConfig config.SSLConfig
+	minTLSVersion := uint16(tls.VersionTLS12)
+	var sslManager *sslmanager.Manager
+	var tlsConfig *tls.Config
+	var sslDomains []string
 
-	serverAddress := net.JoinHostPort(listenAddress, listenPort)
+	serverAddress := net.JoinHostPort(listenAddress, listenerPort)
 	listener, err := net.Listen("tcp", serverAddress)
 	if err != nil {
 		return serverCLIError("listen", map[string]string{"address": serverAddress}, err)
+	}
+	var httpsListener net.Listener
+	if httpPort != "" && httpsPort != "" {
+		httpsAddress := net.JoinHostPort(listenAddress, httpsPort)
+		httpsListener, err = net.Listen("tcp", httpsAddress)
+		if err != nil {
+			_ = listener.Close()
+			return serverCLIError("listen", map[string]string{"address": httpsAddress}, err)
+		}
+		defer func() { _ = httpsListener.Close() }()
 	}
 	if err := service.PrepareRuntimeIdentity(dirs.Config, dirs.Data, dirs.Database, dirs.Cache, dirs.Logs, dirs.Backup, filepath.Dir(dirs.PID)); err != nil {
 		_ = listener.Close()
@@ -481,9 +579,85 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		_ = listener.Close()
 		return serverCLIError("open_database", nil, err)
 	}
+	if databaseStore != nil {
+		if err := installAuditMirror(databaseStore); err != nil {
+			log.Printf("WARN audit mirror initialization failed")
+		}
+	}
 	retryInterval, _ := time.ParseDuration(cfg.Server.Maintenance.SelfHealing.RetryInterval)
 	databaseStore.SetSelfHealingPolicy(retryInterval, cfg.Server.Maintenance.SelfHealing.MaxAttempts)
-	_, databaseMaintenance := databaseStore.SchemaMaintenance()
+	databaseMaintenance := databaseStore == nil
+	if databaseStore != nil {
+		_, databaseMaintenance = databaseStore.SchemaMaintenance()
+	}
+	operatorTokenRegenerated := false
+	for _, generatedSecret := range config.GeneratedSecretKeys() {
+		operatorTokenRegenerated = operatorTokenRegenerated || generatedSecret == "server.token"
+	}
+	if !databaseMaintenance {
+		if err := RecoverSecretRotations(context.Background(), databaseStore, cfgPath, filepath.Join(dirs.Config, "security")); err != nil {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return serverCLIError("recover_secret_rotations", nil, err)
+		}
+		cfg, err = config.Load(cfgPath)
+		if err != nil {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return serverCLIError("reload_configuration_after_secret_recovery", nil, err)
+		}
+		if err := RotateAutomaticSecrets(context.Background(), databaseStore, operatorTokenRegenerated, time.Now().UTC()); err != nil {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return serverCLIError("rotate_automatic_secrets", nil, err)
+		}
+	}
+	sslConfig = cfg.Server.SSL
+	if strings.EqualFold(strings.TrimSpace(sslConfig.MinVersion), "TLS1.3") {
+		minTLSVersion = tls.VersionTLS13
+	}
+	sslManager = sslmanager.NewManager(sslmanager.Config{
+		Enabled: sslConfig.Enabled, CertPath: filepath.Join(dirs.Config, "ssl", "letsencrypt"),
+		Cert: sslConfig.Cert, Key: sslConfig.Key, MinVersion: minTLSVersion,
+		LetsEncrypt: sslmanager.LetsEncryptConfig{Enabled: sslConfig.LetsEncrypt.Enabled, Email: sslConfig.LetsEncrypt.Email, Challenge: sslConfig.LetsEncrypt.Challenge, Staging: sslConfig.LetsEncrypt.Staging, DNSProviderType: sslConfig.LetsEncrypt.DNSProvider, DNSCredentials: sslConfig.LetsEncrypt.DNSCredentials},
+	})
+	sslDomains = make([]string, 0, 1)
+	if sslConfig.Enabled {
+		for _, domain := range strings.Split(os.Getenv("DOMAIN"), ",") {
+			if domain = strings.TrimSpace(domain); domain != "" {
+				sslDomains = append(sslDomains, domain)
+			}
+		}
+		if len(sslDomains) == 0 && strings.TrimSpace(cfg.Server.FQDN) != "" {
+			sslDomains = append(sslDomains, strings.TrimSpace(cfg.Server.FQDN))
+		}
+		if len(sslDomains) == 0 && (sslConfig.LetsEncrypt.Enabled || sslConfig.Cert == "" || sslConfig.Key == "") {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return fmt.Errorf("SSL requires server.fqdn or DOMAIN to be configured")
+		}
+		if sslConfig.LetsEncrypt.Enabled && strings.EqualFold(strings.TrimSpace(sslConfig.LetsEncrypt.Challenge), "dns-01") {
+			if err := sslManager.ValidateDNSProvider(); err != nil {
+				log.Printf("ERROR DNS provider validation failed: %v", err)
+			}
+		}
+		tlsConfig, err = sslManager.GetTLSConfig(sslDomains)
+		if err != nil {
+			_ = databaseStore.Close()
+			_ = listener.Close()
+			return fmt.Errorf("load SSL certificate: %w", err)
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(sslConfig.LetsEncrypt.Challenge), "dns-01") {
+		if err := syncDNSValidationState(context.Background(), databaseStore, sslConfig.LetsEncrypt.DNSProvider, sslConfig.LetsEncrypt.DNSCredentials); err != nil {
+			log.Printf("WARN DNS validation metadata unavailable")
+		}
+		if sslManager.DNSCertificateIssued() {
+			if err := markDNSCredentialValidated(context.Background(), databaseStore); err != nil {
+				log.Printf("WARN could not record DNS credential validation")
+			}
+		}
+	}
 	for _, key := range databaseStore.GeneratedSecretNames() {
 		if err := logger.Audit(logging.AuditRecord{
 			Event: "config.secret_generated", Category: "configuration", Severity: "info",
@@ -631,6 +805,60 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 			log.Printf("GeoIP country database is missing; country filtering is skipped until geoip_update succeeds")
 		}
 	}
+	trustedBlocklistPrefixes := make([]netip.Prefix, 0, len(cfg.Server.TrustedProxies.Additional))
+	for _, rawPrefix := range cfg.Server.TrustedProxies.Additional {
+		if prefix, parseErr := netip.ParsePrefix(strings.TrimSpace(rawPrefix)); parseErr == nil {
+			trustedBlocklistPrefixes = append(trustedBlocklistPrefixes, prefix.Masked())
+		}
+	}
+	blocklistConfig := blocklistConfigFromServer(cfg.Server.Security.Blocklists)
+	blocklistManager, blocklistErr := blocklists.Open(filepath.Join(dirs.Security, "blocklists"), trustedBlocklistPrefixes, nil)
+	if blocklistErr != nil {
+		log.Printf("WARN blocklist manager unavailable: %v", blocklistErr)
+		blocklistManager = nil
+	} else {
+		if err := blocklistManager.Load(blocklistConfig); err != nil {
+			log.Printf("WARN existing blocklists could not be loaded: %v", err)
+		}
+		if blocklistConfig.Enabled && blocklistsNeedInitialUpdate(filepath.Join(dirs.Security, "blocklists"), blocklistConfig) {
+			updateCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			results, updateErr := blocklistManager.Update(updateCtx, blocklistConfig)
+			cancel()
+			for _, result := range results {
+				if result.Err != nil {
+					log.Printf("WARN blocklist source update failed source=%s", result.ID)
+				}
+			}
+			if updateErr != nil {
+				log.Printf("WARN initial blocklist update incomplete")
+			}
+		}
+	}
+	vulnerabilityDB, vulnerabilityErr := vulndb.New(vulndb.Config{Directory: dirs.Security, NVDAPIKey: cfg.Data.CVE.APIKey, NVDSource: cfg.Data.CVE.Source, Trivy: vulndb.TrivyConfig{Enabled: cfg.Data.Trivy.Enabled, Source: cfg.Data.Trivy.Source}, OCIPuller: vulndb.HTTPRegistryPuller{}})
+	if vulnerabilityErr != nil {
+		log.Printf("WARN vulnerability database manager unavailable: %v", vulnerabilityErr)
+		vulnerabilityDB = nil
+	} else {
+		defer func() { closeWithLog("vulnerability database manager", vulnerabilityDB.Close) }()
+	}
+	var pgpManager *securitypgp.Manager
+	if installationSecret, secretErr := databaseStore.Secret(context.Background(), "installation_secret"); secretErr == nil {
+		pgpManager, secretErr = securitypgp.New(filepath.Join(dirs.Config, "security"), installationSecret)
+		clear(installationSecret)
+		if secretErr != nil {
+			log.Printf("WARN PGP key manager unavailable: %v", secretErr)
+		} else {
+			pgpManager.SetSecretProvider(func() ([]byte, error) {
+				return databaseStore.Secret(context.Background(), "installation_secret")
+			})
+			defer pgpManager.Close()
+			if recoveryErr := recoverPGPRotation(context.Background(), databaseStore, pgpManager); recoveryErr != nil {
+				return serverCLIError("initialize_pgp_rotation_recovery", nil, recoveryErr)
+			}
+		}
+	} else {
+		log.Printf("WARN PGP installation secret unavailable")
+	}
 	timezone := cfg.Server.Scheduler.Timezone
 	if timezone == "" {
 		timezone = "America/New_York"
@@ -675,6 +903,9 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	}))
 	torManager := overlay.NewTorManager(appCtx, cfg.Server.Tor)
 	for name, task := range cfg.Server.Scheduler.Tasks {
+		if name == "blocklist_update" && (!blocklistConfig.Enabled || !blocklistConfig.AutoUpdate) {
+			continue
+		}
 		if name == "tor_health" && !overlay.TorInstalled(cfg.Server.Tor.Binary) {
 			continue
 		}
@@ -695,6 +926,73 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 					return err
 				})
 			}
+		case "database_check":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				db, err := databaseStore.Read(ctx)
+				if err != nil {
+					return err
+				}
+				return db.PingContext(ctx)
+			}
+		case "ssl_renewal":
+			if sslConfig.Enabled && sslConfig.LetsEncrypt.Enabled {
+				callback = func() error {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					renewed, validUntil, err := sslManager.Renew(ctx, sslDomains)
+					if err != nil {
+						_ = logger.Audit(logging.AuditRecord{Event: "ssl.renewal_failed", Category: "security", Severity: "error", Actor: logging.Actor{Type: "system"}, Details: map[string]any{"domains": sslDomains, "error": err.Error()}, Result: "failure"})
+						if maintenanceRecipient != "" && notifier.Status().Enabled {
+							notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer notifyCancel()
+							expiresIn, expiryDate := "unknown", "unknown"
+							if !validUntil.IsZero() {
+								expiresIn = time.Until(validUntil).Round(time.Hour).String()
+								expiryDate = validUntil.UTC().Format(time.RFC3339)
+							}
+							_ = notifier.SendTemplate(notifyCtx, "ssl_renewal_failed", maintenanceRecipient, map[string]string{"error": err.Error(), "expires_in": expiresIn, "expiry_date": expiryDate, "next_retry": "1 day"})
+						}
+						return err
+					}
+					if renewed {
+						if strings.EqualFold(strings.TrimSpace(sslConfig.LetsEncrypt.Challenge), "dns-01") {
+							if err := markDNSCredentialValidated(ctx, databaseStore); err != nil {
+								return err
+							}
+						}
+						_ = logger.Audit(logging.AuditRecord{Event: "ssl.renewed", Category: "security", Severity: "info", Actor: logging.Actor{Type: "system"}, Details: map[string]any{"domains": sslDomains}, Result: "success"})
+						if maintenanceRecipient != "" && notifier.Status().Enabled {
+							ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+							defer cancel()
+							_ = notifier.SendTemplate(ctx, "ssl_renewed", maintenanceRecipient, map[string]string{"valid_until": validUntil.UTC().Format(time.RFC3339)})
+						}
+					}
+					return nil
+				}
+			}
+		case "disk_check":
+			callback = func() error {
+				total, available, err := service.DiskSpace(dirs.Data)
+				if err != nil {
+					return err
+				}
+				if total <= 0 {
+					return nil
+				}
+				used := int((total - available) * 100 / total)
+				threshold := cfg.Server.Notifications.DiskLow.ThresholdPercent
+				if threshold < 1 || threshold > 100 {
+					threshold = 85
+				}
+				if used < threshold || maintenanceRecipient == "" || !notifier.Status().Enabled {
+					return nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return notifier.SendTemplate(ctx, "disk_low", maintenanceRecipient, map[string]string{"path": dirs.Data, "used_percent": strconv.Itoa(used), "free": strconv.FormatInt(available, 10), "threshold_percent": strconv.Itoa(threshold)})
+			}
 		case "geoip_update":
 			if geoManager != nil {
 				callback = func() error {
@@ -703,14 +1001,82 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 					return geoManager.Update(ctx)
 				}
 			}
+		case "blocklist_update":
+			if blocklistManager != nil {
+				callback = func() error {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+					defer cancel()
+					results, err := blocklistManager.Update(ctx, blocklistConfig)
+					for _, result := range results {
+						if result.Err != nil {
+							log.Printf("WARN blocklist source update failed source=%s", result.ID)
+						}
+					}
+					return err
+				}
+			}
+		case "cve_update":
+			callback = func() error {
+				if vulnerabilityDB == nil {
+					return errors.New("vulnerability database manager is unavailable")
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+				defer cancel()
+				nvdErr := vulnerabilityDB.UpdateNVD(ctx)
+				trivyErr := vulnerabilityDB.UpdateTrivy(ctx)
+				return errors.Join(nvdErr, trivyErr)
+			}
+		case "keyserver_retry":
+			callback = func() error {
+				if pgpManager == nil {
+					return nil
+				}
+				if _, _, err := pgpManager.PublicKey(); errors.Is(err, securitypgp.ErrNoKey) {
+					return nil
+				} else if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				results, err := pgpManager.RetryKeyservers(ctx, cfg.Web.Security.Keyservers)
+				if err != nil {
+					return err
+				}
+				return recordPGPKeyserverStatuses(ctx, databaseStore, results)
+			}
+		case "ip_block_cleanup":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, err := databaseStore.ExpireIPBlocks(ctx, time.Now().UTC())
+				return err
+			}
 		case "backup_daily":
 			callback = func() error {
 				limits, err := service.ParseBackupLimits(cfg.Server.Restore)
 				if err != nil {
+					recordBackupFailure(logger, notifier, maintenanceRecipient, "backup_daily", err)
 					return err
 				}
-				options := service.BackupOptions{Password: cfg.Server.Backup.EncryptionPassword, Retention: cfg.Server.Backup.Retention, Limits: limits, Compliance: complianceEnabled(cfg.Server.Compliance), ExternalTLS: map[string]string{"cert": cfg.Server.SSL.Cert, "key": cfg.Server.SSL.Key}}
-				_, err = service.CreateBackupWithOptions("", false, false, Version, options)
+				options := service.BackupOptions{Password: cfg.Server.Backup.EncryptionPassword, Retention: cfg.Server.Backup.Retention, Limits: limits, Compliance: complianceEnabled(cfg.Server.Compliance), ExternalTLS: map[string]string{"cert": cfg.Server.SSL.Cert, "key": cfg.Server.SSL.Key}, Audit: backupAuditCallback(logger), DiskThreshold: cfg.Server.Maintenance.Cleanup.DiskThreshold}
+				_, err = service.CreateDailyBackupSet(Version, options)
+				if err != nil {
+					notifyBackupFailure(notifier, maintenanceRecipient, "backup_daily", err)
+				}
+				return err
+			}
+		case "backup_hourly":
+			callback = func() error {
+				limits, err := service.ParseBackupLimits(cfg.Server.Restore)
+				if err != nil {
+					recordBackupFailure(logger, notifier, maintenanceRecipient, "backup_hourly", err)
+					return err
+				}
+				options := service.BackupOptions{Password: cfg.Server.Backup.EncryptionPassword, Retention: cfg.Server.Backup.Retention, Limits: limits, Compliance: complianceEnabled(cfg.Server.Compliance), ExternalTLS: map[string]string{"cert": cfg.Server.SSL.Cert, "key": cfg.Server.SSL.Key}, Audit: backupAuditCallback(logger), DiskThreshold: cfg.Server.Maintenance.Cleanup.DiskThreshold}
+				_, err = service.CreateHourlyIncremental(Version, options)
+				if err != nil {
+					notifyBackupFailure(notifier, maintenanceRecipient, "backup_hourly", err)
+				}
 				return err
 			}
 		case "update_check":
@@ -718,29 +1084,60 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 				_, err := service.CheckForUpdate(context.Background(), Version, cfg.Server.Update.Branch, buildEpoch())
 				return err
 			}
+		case "log_rotation":
+			callback = func() error {
+				if err := logger.RotateDueNow(time.Now().UTC()); err != nil {
+					return err
+				}
+				return cleanupOldLogArchives(dirs.Logs, cfg.Server.Maintenance.Cleanup.LogRetentionDays)
+			}
 		case "security_cleanup":
 			callback = func() error {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				cutoff := time.Now().UTC().AddDate(0, 0, -365).Format(time.RFC3339)
-				return databaseStore.Write(ctx, func(tx *sql.Tx) error {
+				if err := RotateAutomaticSecrets(ctx, databaseStore, false, time.Now().UTC()); err != nil {
+					return err
+				}
+				retentionDays := cfg.Server.Security.Reports.RetentionDays
+				if retentionDays < 1 {
+					retentionDays = 365
+				}
+				cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
+				if err := databaseStore.Write(ctx, func(tx *sql.Tx) error {
 					_, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM security_reports WHERE closed_at IS NOT NULL AND closed_at <= ?`), cutoff)
 					return err
-				})
+				}); err != nil {
+					return err
+				}
+				oldKey := filepath.Join(dirs.Config, "security", "pgp.priv.old.asc.enc")
+				if info, err := os.Stat(oldKey); err == nil && time.Since(info.ModTime()) >= 30*24*time.Hour {
+					return os.Remove(oldKey)
+				} else if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				return nil
 			}
 		case "healthcheck_self":
 			callback = func() error {
+				healthPort, scheme := httpPort, "http"
+				if healthPort == "" {
+					healthPort, scheme = httpsPort, "https"
+				}
 				host := listenAddress
 				if host == "::" || host == "0.0.0.0" {
 					host = "127.0.0.1"
 				}
 				requestCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "http://"+net.JoinHostPort(host, listenPort)+"/api/v1/server/healthz", nil)
+				request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, scheme+"://"+net.JoinHostPort(host, healthPort)+"/api/v1/server/healthz", nil)
 				if err != nil {
 					return err
 				}
-				response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+				client := &http.Client{Timeout: 5 * time.Second}
+				if scheme == "https" {
+					client.Transport = &http.Transport{TLSClientConfig: &tls.Config{MinVersion: minTLSVersion, ServerName: cfg.Server.FQDN}}
+				}
+				response, err := client.Do(request)
 				if err != nil {
 					return err
 				}
@@ -787,7 +1184,11 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 			return serverCLIError("register_scheduler_task", map[string]string{"name": name}, err)
 		}
 	}
-	appHandler = httpapp.NewHandlerWithDependencies(store, Version, buildStamp(), cfg.Server.RateLimit, cfg.Server.Token, databaseStore, ownerService, cfg.Server.BaseURL, cfg.Server.TrustedProxies, geoManager, geoip.Policy{Enabled: cfg.Server.GeoIP.Enabled, DenyCountries: cfg.Server.GeoIP.DenyCountries, AllowCountries: cfg.Server.GeoIP.AllowCountries}, httpapp.HandlerDependencies{Metrics: metricsRegistry, Notifications: notifier, Scheduler: schedulerRunner, I2P: i2pManager, Tor: torManager, Cache: cache, EncryptionKey: cfg.Server.EncryptionKey, BuildCommit: CommitID, BuildDate: BuildDate, Logger: logger})
+	appHandler = httpapp.NewHandlerWithDependencies(store, Version, buildStamp(), cfg.Server.RateLimit, cfg.Server.Token, databaseStore, ownerService, cfg.Server.BaseURL, cfg.Server.TrustedProxies, geoManager, geoip.Policy{Enabled: cfg.Server.GeoIP.Enabled, DenyCountries: cfg.Server.GeoIP.DenyCountries, AllowCountries: cfg.Server.GeoIP.AllowCountries}, httpapp.HandlerDependencies{Metrics: metricsRegistry, Notifications: notifier, Scheduler: schedulerRunner, I2P: i2pManager, Tor: torManager, Cache: cache, EncryptionKey: cfg.Server.EncryptionKey, BuildCommit: CommitID, BuildDate: BuildDate, Logger: logger, Blocklists: blocklistManager, VulnerabilityDB: vulnerabilityDB})
+	appHandler = sslManager.GetHTTPHandler(appHandler)
+	if closer, ok := appHandler.(interface{ Close() error }); ok {
+		defer func() { closeWithLog("rate limiter", closer.Close) }()
+	}
 	server := &http.Server{
 		Addr:              serverAddress,
 		Handler:           appHandler,
@@ -797,7 +1198,11 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	serverErrors := make(chan error, 1)
+	var httpsServer *http.Server
+	if httpsListener != nil {
+		httpsServer = &http.Server{Addr: net.JoinHostPort(listenAddress, httpsPort), Handler: appHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20}
+	}
+	serverErrors := make(chan error, 3)
 	if err := torManager.Start(); err != nil {
 		_ = listener.Close()
 		return serverCLIError("start_tor", nil, err)
@@ -823,10 +1228,20 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	if token := config.TakeGeneratedOperatorTokenDisclosure(); token != "" {
 		fmt.Printf("%s\n", serverCLIText("cli.server.operator_token", map[string]string{"token": token}))
 	}
+	servingListener := listener
+	if tlsConfig != nil && httpsListener == nil {
+		servingListener = tls.NewListener(listener, tlsConfig)
+	}
 	go func() {
 		log.Print(serverCLIText("cli.server.listening", map[string]string{"version": Version, "address": server.Addr}))
-		serverErrors <- server.Serve(listener)
+		serverErrors <- server.Serve(servingListener)
 	}()
+	if httpsServer != nil {
+		go func() {
+			log.Print(serverCLIText("cli.server.listening", map[string]string{"version": Version, "address": httpsServer.Addr}))
+			serverErrors <- httpsServer.Serve(tls.NewListener(httpsListener, tlsConfig))
+		}()
+	}
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
@@ -863,10 +1278,39 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	if err := server.Shutdown(ctx); err != nil {
 		return serverCLIError("shutdown_http", nil, err)
 	}
+	if httpsServer != nil {
+		if err := httpsServer.Shutdown(ctx); err != nil {
+			return serverCLIError("shutdown_http", nil, err)
+		}
+	}
 	if err := <-serverErrors; err != nil && !isExpectedHTTPServerClose(err) {
 		return serverCLIError("serve_http", nil, err)
 	}
 	return nil
+}
+
+func installAuditMirror(store *database.Store) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	return logging.SetAuditMirror(func(record logging.AuditRecord) error {
+		details, err := json.Marshal(record.Details)
+		if err != nil {
+			return err
+		}
+		var targetType, targetID string
+		if record.Target != nil {
+			targetType, targetID = record.Target.Type, record.Target.ID
+		}
+		var actorIP any
+		if record.Actor.IP != "" {
+			actorIP = record.Actor.IP
+		}
+		return store.Write(context.Background(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(store.MapObjectNames(`INSERT INTO audit_log(level,category,action,actor_ip,target_type,target_id,details,success) VALUES(?,?,?,?,?,?,?,?)`), record.Severity, record.Category, record.Event, actorIP, targetType, targetID, string(details), record.Result == "success")
+			return err
+		})
+	})
 }
 
 func retryDatabase(ctx context.Context, store *database.Store, interval time.Duration, maxAttempts int, logger *logging.Logger, notifier *notifications.Notifier, recipient, language string, notify config.MaintenanceNotifyConfig, recovered func()) {
@@ -939,6 +1383,35 @@ func recordMaintenanceAudit(logger *logging.Logger, event string, state database
 	}
 }
 
+func backupAuditCallback(logger *logging.Logger) func(string, string, map[string]any, string) error {
+	return func(event, severity string, details map[string]any, result string) error {
+		if logger == nil {
+			return nil
+		}
+		return logger.Audit(logging.AuditRecord{Event: event, Category: "system", Severity: severity, Actor: logging.Actor{Type: "system"}, Details: details, Result: result})
+	}
+}
+
+func recordBackupFailure(logger *logging.Logger, notifier *notifications.Notifier, recipient, task string, cause error) {
+	if logger != nil {
+		if err := logger.Audit(logging.AuditRecord{Event: "backup.failed", Category: "system", Severity: "error", Actor: logging.Actor{Type: "system"}, Details: map[string]any{"task": task, "error": cause.Error()}, Reason: cause.Error(), Result: "failure"}); err != nil {
+			log.Printf("backup audit write failed event=backup.failed")
+		}
+	}
+	notifyBackupFailure(notifier, recipient, task, cause)
+}
+
+func notifyBackupFailure(notifier *notifications.Notifier, recipient, task string, cause error) {
+	if notifier == nil || strings.TrimSpace(recipient) == "" || !notifier.Status().Enabled {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := notifier.SendTemplate(ctx, "backup_failed", recipient, map[string]string{"filename": task, "error": cause.Error()}); err != nil {
+		log.Printf("backup failure notification delivery failed task=%s", task)
+	}
+}
+
 func recordMaintenanceExhausted(logger *logging.Logger, notifier *notifications.Notifier, recipient, language string, state database.SchemaMaintenance) {
 	recordMaintenanceAudit(logger, "server.self_healing_exhausted", state, 0, "failure")
 	sendMaintenanceNotice(notifier, recipient, language, state, "email.maintenance_events.exhausted", 0, "email.maintenance_actions.operator_required")
@@ -975,6 +1448,26 @@ func resolveI2PEnabled(configValue, flagSet, flagValue bool, envValue string, en
 		return configValue, nil
 	}
 	return config.ParseBoolOrDefault("I2P_ENABLED", envValue, configValue), nil
+}
+
+func parseServerPorts(configured string, sslEnabled bool) (httpPort, httpsPort string, err error) {
+	parts := strings.Split(strings.TrimSpace(configured), ",")
+	if len(parts) > 2 {
+		return "", "", fmt.Errorf("server.port must contain one port or an HTTP,HTTPS pair")
+	}
+	for index := range parts {
+		parts[index] = strings.TrimSpace(parts[index])
+		if parts[index] == "" {
+			return "", "", fmt.Errorf("server.port contains an empty port")
+		}
+	}
+	if len(parts) == 2 {
+		return parts[0], parts[1], nil
+	}
+	if parts[0] == "443" || sslEnabled {
+		return "", parts[0], nil
+	}
+	return parts[0], "", nil
 }
 
 func resolveListenSettings(configAddress, configPort, flagAddress, flagPort, envAddress, envPort string) (string, string, bool) {
@@ -1297,6 +1790,58 @@ func confirmYes() bool {
 func confirmTypedYes() bool {
 	answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
 	return err == nil && strings.TrimSpace(answer) == "yes"
+}
+
+func syncDNSValidationState(ctx context.Context, store *database.Store, provider string, credentials map[string]string) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	hasher := sha256.New()
+	_, _ = hasher.Write([]byte(strings.ToLower(strings.TrimSpace(provider))))
+	_, _ = hasher.Write([]byte{0})
+	keys := make([]string, 0, len(credentials))
+	for name := range credentials {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		_, _ = hasher.Write([]byte(name))
+		_, _ = hasher.Write([]byte{0})
+		_, _ = hasher.Write([]byte(credentials[name]))
+		_, _ = hasher.Write([]byte{0})
+	}
+	fingerprint := hex.EncodeToString(hasher.Sum(nil))
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	var previous string
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM server_state WHERE key='dns_credentials_fingerprint'`)).Scan(&previous)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if previous == fingerprint {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, store.MapObjectNames(`DELETE FROM app_secrets WHERE name='dns_validated_at'`)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO server_state(key,value,updated_at) VALUES('dns_credentials_fingerprint',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), fingerprint, now)
+		return err
+	})
+}
+
+func markDNSCredentialValidated(ctx context.Context, store *database.Store) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES('dns_validated_at',?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), now, now)
+		return err
+	})
 }
 
 func buildStamp() string {

@@ -130,6 +130,10 @@ func (l *Logger) Audit(record AuditRecord) error {
 	} else if !ulidPattern.MatchString(record.ID) {
 		return fmt.Errorf("invalid audit ULID %q", record.ID)
 	}
+	if record.Details == nil {
+		record.Details = make(map[string]any)
+	}
+	record.Details["audit_id"] = record.ID
 	if record.Reason != "" {
 		record.Reason = sanitize(emailPattern.ReplaceAllStringFunc(record.Reason, maskEmail))
 	}
@@ -145,8 +149,8 @@ func (l *Logger) Audit(record AuditRecord) error {
 		record.Details = sanitizeMap(decoded, true)
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.files[KindAudit] == nil {
+		l.mu.Unlock()
 		return nil
 	}
 	if l.auditPrev == "" {
@@ -155,11 +159,17 @@ func (l *Logger) Audit(record AuditRecord) error {
 	record.Prev = l.auditPrev
 	data, err := json.Marshal(record)
 	if err != nil {
+		l.mu.Unlock()
 		return err
 	}
 	line := string(data)
 	if err = l.writeLocked(KindAudit, line); err != nil {
+		l.mu.Unlock()
 		return err
+	}
+	l.mu.Unlock()
+	if err := mirrorAudit(record); err != nil {
+		_ = l.Audit(AuditRecord{Event: "audit.mirror_failed", Category: "security", Severity: "warn", Actor: Actor{Type: "system"}, Details: map[string]any{"audit_id": record.ID, "table": "audit_log"}, Result: "failure"})
 	}
 	return nil
 }
@@ -192,3 +202,7 @@ func ulid() string {
 	}
 	return string(out[:])
 }
+
+// NewAuditID returns a sortable ULID suitable for an audit record shared with
+// a queryable database mirror.
+func NewAuditID() string { return ulid() }

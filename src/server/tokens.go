@@ -43,13 +43,11 @@ func tokenPageHandler(service *owners.Service) http.HandlerFunc {
 				data["linkedCount"], data["resourceCount"] = linkedCount, 0
 			}
 			if cookie, cookieErr := r.Cookie(tokenViewCookieName); cookieErr == nil {
-				var id string
-				if cookie.Value == "primary" {
+				id, validView := service.VerifyTokenView(r.Context(), cookie.Value)
+				if validView && id == "primary" {
 					id = credential.ID
-				} else {
-					id = cookie.Value
 				}
-				if id != "" {
+				if validView && id != "" {
 					if value, displayErr := service.TokenForDisplay(r.Context(), credential, id); displayErr == nil {
 						if id == credential.ID {
 							data["primary"] = value
@@ -230,12 +228,12 @@ func issueOwnerToken(service *owners.Service, api bool) http.HandlerFunc {
 				return
 			}
 		} else {
-			if !validCSRF(r) {
-				http.Error(w, i18n.Translate(languageFor(r), "errors.form.rejected"), http.StatusForbidden)
+			if _, err := ownerCredentialFromAny(r, service); err == nil {
+				renderLocalizedErrorPage(w, r, http.StatusConflict, "errors.token.primary_exists_title", "errors.token.primary_exists")
 				return
 			}
-			if _, err := ownerFromCookie(r, service); err == nil {
-				renderLocalizedErrorPage(w, r, http.StatusConflict, "errors.token.primary_exists_title", "errors.token.primary_exists")
+			if !validCSRF(r) {
+				http.Error(w, i18n.Translate(languageFor(r), "errors.form.rejected"), http.StatusForbidden)
 				return
 			}
 		}
@@ -252,7 +250,7 @@ func issueOwnerToken(service *owners.Service, api bool) http.HandlerFunc {
 		}
 		auditTokenRequest(r, "token.created", issued.OwnerID, issued.ID, tokenPrefix(issued.Token), "web", "owner")
 		setOwnerCookie(w, r, issued.Token, service.CookieMaxAge())
-		setTokenViewCookie(w, r, "primary")
+		setTokenViewCookie(w, r, "primary", service)
 		http.Redirect(w, r, "/server/preferences/tokens#primary", http.StatusSeeOther)
 	}
 }
@@ -260,9 +258,20 @@ func issueOwnerToken(service *owners.Service, api bool) http.HandlerFunc {
 func ownersCredentialFromAny(r *http.Request, service *owners.Service) (owners.Credential, error) {
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(header), "bearer ") {
-		return service.Authenticate(r.Context(), strings.TrimSpace(header[len("Bearer "):]))
+		return service.Validate(r.Context(), strings.TrimSpace(header[len("Bearer "):]))
 	}
 	return owners.Credential{}, errors.New("no bearer token")
+}
+
+func ownerCredentialFromAny(r *http.Request, service *owners.Service) (owners.Credential, error) {
+	if credential, err := ownersCredentialFromAny(r, service); err == nil {
+		return credential, nil
+	}
+	cookie, err := r.Cookie(ownerCookieName)
+	if err != nil {
+		return owners.Credential{}, err
+	}
+	return service.Validate(r.Context(), cookie.Value)
 }
 
 func setOwnerCookie(w http.ResponseWriter, r *http.Request, token string, maxAge time.Duration) {
@@ -510,7 +519,7 @@ func registerTokenRoutes(mux *RouteRegistry, service *owners.Service) {
 			return
 		}
 		auditTokenRequest(r, "token.revealed", credential.OwnerID, credential.ID, tokenPrefix(token), "web", "owner")
-		setTokenViewCookie(w, r, "primary")
+		setTokenViewCookie(w, r, "primary", service)
 		http.Redirect(w, r, "/server/preferences/tokens#primary", http.StatusSeeOther)
 	}))
 	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/primary/reveal", primaryTokenAPI(service, "reveal"))
@@ -522,7 +531,7 @@ func registerTokenRoutes(mux *RouteRegistry, service *owners.Service) {
 		}
 		auditTokenRequest(r, "token.rotated", issued.OwnerID, issued.ID, tokenPrefix(issued.Token), "web", "owner")
 		setOwnerCookie(w, r, issued.Token, service.CookieMaxAge())
-		setTokenViewCookie(w, r, "primary")
+		setTokenViewCookie(w, r, "primary", service)
 		http.Redirect(w, r, "/server/preferences/tokens#primary", http.StatusSeeOther)
 	}))
 	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/primary/rotate", primaryTokenAPI(service, "rotate"))
@@ -552,7 +561,7 @@ func registerTokenRoutes(mux *RouteRegistry, service *owners.Service) {
 			return
 		}
 		auditTokenRequest(r, "token.created", issued.OwnerID, issued.ID, tokenPrefix(issued.Token), "web", "owner")
-		setTokenViewCookie(w, r, issued.ID)
+		setTokenViewCookie(w, r, issued.ID, service)
 		http.Redirect(w, r, "/server/preferences/tokens#token-"+issued.ID, http.StatusSeeOther)
 	}))
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/preferences/tokens", linkedTokenAPI(service))
@@ -567,8 +576,12 @@ func registerTokenRoutes(mux *RouteRegistry, service *owners.Service) {
 	mux.HandleFunc("DELETE /api/"+apiVersion+"/server/preferences/tokens/{id}", linkedTokenAPIAction(service, "revoke"))
 }
 
-func setTokenViewCookie(w http.ResponseWriter, r *http.Request, value string) {
-	http.SetCookie(w, &http.Cookie{Name: tokenViewCookieName, Value: value, Path: "/server/preferences/tokens", MaxAge: 60, Expires: time.Now().Add(time.Minute), Secure: requestScheme(r) == "https", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+func setTokenViewCookie(w http.ResponseWriter, r *http.Request, value string, service *owners.Service) {
+	signed, err := service.SignTokenView(r.Context(), value)
+	if err != nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: tokenViewCookieName, Value: signed, Path: "/server/preferences/tokens", MaxAge: 60, Expires: time.Now().Add(time.Minute), Secure: requestScheme(r) == "https", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
 func tokenValidationDetails(err error) map[string]interface{} {
@@ -667,7 +680,7 @@ func linkedWebAction(service *owners.Service, action string) func(http.ResponseW
 				return
 			}
 			auditTokenRequest(r, "token.revealed", owner.OwnerID, id, tokenPrefix(token), "web", "owner")
-			setTokenViewCookie(w, r, id)
+			setTokenViewCookie(w, r, id, service)
 		case "rotate":
 			issued, err := service.Rotate(r.Context(), owner, id)
 			if err != nil {
@@ -675,7 +688,7 @@ func linkedWebAction(service *owners.Service, action string) func(http.ResponseW
 				return
 			}
 			auditTokenRequest(r, "token.rotated", issued.OwnerID, issued.ID, tokenPrefix(issued.Token), "web", "owner")
-			setTokenViewCookie(w, r, issued.ID)
+			setTokenViewCookie(w, r, issued.ID, service)
 		case "revoke":
 			if err := service.RevokeLinked(r.Context(), owner, id); err != nil {
 				http.Error(w, i18n.Translate(languageFor(r), "errors.token.revoke_failed"), http.StatusNotFound)

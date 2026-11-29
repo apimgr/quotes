@@ -3,6 +3,7 @@ package owner
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +11,51 @@ import (
 
 	"github.com/apimgr/quotes/src/database"
 )
+
+func TestTokenViewCookieSignatureUsesGraceKey(t *testing.T) {
+	ctx := context.Background()
+	store, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	service, err := New(store, []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey, err := store.Secret(ctx, "cookie_signing_key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(oldKey)
+	signed, err := service.SignTokenView(ctx, "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	newKey := make([]byte, 32)
+	for index := range newKey {
+		newKey[index] = byte(index + 1)
+	}
+	if err := store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO app_secrets(name,value,updated_at) VALUES('cookie_signing_key_previous',?,?)`, base64.StdEncoding.EncodeToString(oldKey), now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO app_secrets(name,value,updated_at) VALUES('cookie_signing_key_previous_until',?,?)`, now.Add(7*24*time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE app_secrets SET value=?,updated_at=? WHERE name='cookie_signing_key'`, base64.StdEncoding.EncodeToString(newKey), now.Format(time.RFC3339Nano))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := service.VerifyTokenView(ctx, signed); !ok || id != "primary" {
+		t.Fatalf("previous cookie signature rejected: id=%q ok=%t", id, ok)
+	}
+	if _, ok := service.VerifyTokenView(ctx, "primary.invalid"); ok {
+		t.Fatal("unsigned token-view cookie accepted")
+	}
+}
 
 func TestOwnerAndLinkedTokenLifecycle(t *testing.T) {
 	ctx := context.Background()

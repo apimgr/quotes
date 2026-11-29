@@ -55,7 +55,9 @@ For create and update, `expires` accepts `never`, `7d`, `30d`, `90d`, or `1y`. A
 
 Lists default to 250 items and allow up to 1000. Invalid categories, IDs, and pagination values return an error. The server applies persistent sliding-window limits by request class: reads, writes, health checks, strict token-management actions, and authentication failures, with an additional global burst ceiling. Unauthenticated requests are keyed by normalized client IP; valid Bearer credentials are keyed by token ID. Limits are configured under `server.rate_limit` in `yaml.d/security.yml`. Request-size limits apply separately. API routes return JSON to browser and API clients; `Accept: text/plain` requests readable text output across JSON endpoints. The health API also has an explicit `.txt` endpoint.
 
-Health responses include core checks and overlay checks when enabled. They also include stable `data_*` checks for the bundled quote collections and, when GeoIP is enabled, `geoip_*` checks for each database. Missing or stale optional GeoIP data reports `degraded`; it does not make the service unhealthy.
+Health responses include core checks and overlay checks when enabled. They also include stable `data_*` checks for the bundled quote collections, `cve_nvd` for the NVD database, `trivy_db` when Trivy data is enabled, `blocklist_*` checks for active blocklist sources, and, when GeoIP is enabled, `geoip_*` checks for each database. Missing or stale security and GeoIP data reports `degraded`; it does not make the service unhealthy. Quote collection checks are critical and make the service unhealthy if their embedded data is unavailable.
+
+The Help API includes current Tor and I2P runtime status alongside its configured content. The About API includes the same original-content attribution, version/build details, and DB-IP attribution shown on the About page. The Privacy API includes the current request's TLS disclosure, contact-reporting state, operator-supplied content, and GPC-aware CCPA opt-out state; `ccpa.cookie_opted_out` distinguishes the saved browser choice from `ccpa.gpc_signal`.
 
 ## Public feeds and discovery
 

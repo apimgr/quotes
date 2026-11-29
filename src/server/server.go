@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -32,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/apimgr/quotes/src/blocklists"
 	"github.com/apimgr/quotes/src/catalog"
 	commonformat "github.com/apimgr/quotes/src/common/format"
 	"github.com/apimgr/quotes/src/common/i18n"
@@ -51,6 +54,7 @@ import (
 	"github.com/apimgr/quotes/src/securitypgp"
 	"github.com/apimgr/quotes/src/server/metrics"
 	swaggertheme "github.com/apimgr/quotes/src/swagger"
+	"github.com/apimgr/quotes/src/vulndb"
 	"github.com/graphql-go/graphql"
 )
 
@@ -101,19 +105,40 @@ type rateCounter struct {
 
 type rateLimiter struct {
 	mu             sync.Mutex
+	fallbackMu     sync.Mutex
 	requests       map[string]rateCounter
 	database       *database.Store
+	cache          database.Cache
+	cacheFallback  bool
+	fallbackStop   chan struct{}
+	fallbackDone   chan struct{}
+	fallbackErr    error
 	owners         *owners.Service
 	operatorToken  string
 	limits         config.RateLimitConfig
 	dynamic        bool
 	logger         *logging.Logger
 	metrics        *metrics.Registry
+	blocklists     *blocklists.Manager
+	notifier       *notifications.Notifier
 	identitySecret []byte
 }
 
+type rateLimiterLifecycleHandler struct {
+	http.Handler
+	limiter *rateLimiter
+}
+
+func (h *rateLimiterLifecycleHandler) Close() error {
+	return h.limiter.Close()
+}
+
 func newRateLimiter(limits config.RateLimitConfig) *rateLimiter {
-	return &rateLimiter{requests: make(map[string]rateCounter), limits: limits}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		panic("cryptographic randomness is unavailable for rate-limit identities")
+	}
+	return &rateLimiter{requests: make(map[string]rateCounter), limits: limits, identitySecret: secret}
 }
 
 func (l *rateLimiter) allow(key string, limit int, window, retention time.Duration, now time.Time) (bool, time.Duration) {
@@ -190,16 +215,166 @@ func (l *rateLimiter) allow(key string, limit int, window, retention time.Durati
 
 func (l *rateLimiter) allowRequest(ctx context.Context, key string, bucket config.RateLimitBucketConfig, retention time.Duration, now time.Time) (bool, time.Duration, error) {
 	window := time.Duration(bucket.Window) * time.Second
-	if l.database != nil {
-		allowed, retryAfter, err := l.database.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now)
-		if err == nil {
+	if shared, ok := l.cache.(database.WeightedRateLimitCache); ok {
+		if l.usingMemoryFallback() {
+			allowed, retryAfter := l.allow(key, bucket.Requests, window, retention, now)
 			return allowed, retryAfter, nil
+		}
+		allowed, retryAfter, err := shared.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now)
+		if err == nil {
+			if l.database != nil {
+				if _, _, persistErr := l.database.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now); persistErr != nil {
+					log.Printf("WARN could not persist the shared rate-limit snapshot")
+				}
+			}
+			return allowed, retryAfter, nil
+		}
+		if l.database == nil {
+			return false, 0, err
+		}
+		if fallbackErr := l.activateMemoryFallback(ctx, err); fallbackErr != nil {
+			return false, 0, fallbackErr
 		}
 		allowed, retryAfter = l.allow(key, bucket.Requests, window, retention, now)
 		return allowed, retryAfter, nil
 	}
+	if l.database != nil {
+		allowed, retryAfter, err := l.database.AllowRateLimit(ctx, key, bucket.Requests, window, retention, now)
+		return allowed, retryAfter, err
+	}
 	allowed, retryAfter := l.allow(key, bucket.Requests, window, retention, now)
 	return allowed, retryAfter, nil
+}
+
+func (l *rateLimiter) rateLimitExceeded(ctx context.Context, key string, limit int, window time.Duration, now time.Time) (bool, error) {
+	if shared, ok := l.cache.(database.WeightedRateLimitCache); ok {
+		if l.usingMemoryFallback() {
+			return l.memoryRateLimitExceeded(key, limit, window, now), nil
+		}
+		if exceeded, err := shared.RateLimitExceeded(ctx, key, limit, window, now); err == nil {
+			return exceeded, nil
+		} else if l.database != nil {
+			if fallbackErr := l.activateMemoryFallback(ctx, err); fallbackErr != nil {
+				return false, fallbackErr
+			}
+			return l.memoryRateLimitExceeded(key, limit, window, now), nil
+		} else {
+			return false, err
+		}
+	}
+	if l.database != nil {
+		return l.database.RateLimitExceeded(ctx, key, limit, window, now)
+	}
+	return false, nil
+}
+
+func (l *rateLimiter) usingMemoryFallback() bool {
+	l.fallbackMu.Lock()
+	defer l.fallbackMu.Unlock()
+	return l.cacheFallback
+}
+
+func (l *rateLimiter) activateMemoryFallback(ctx context.Context, cacheErr error) error {
+	l.fallbackMu.Lock()
+	defer l.fallbackMu.Unlock()
+	if l.cacheFallback {
+		return nil
+	}
+	if l.database == nil {
+		return fmt.Errorf("external cache is unavailable and no database is configured: %w", cacheErr)
+	}
+	counters, err := l.database.LoadRateLimitCounters(ctx)
+	if err != nil {
+		return fmt.Errorf("external cache is unavailable and persisted rate-limit counters could not be loaded: %w", err)
+	}
+	now := time.Now().UTC()
+	retention := rateLimitRetentionWindow(l.currentLimits())
+	l.mu.Lock()
+	for _, counter := range counters {
+		if counter.WindowStart.IsZero() || now.Sub(counter.WindowStart) > retention {
+			continue
+		}
+		l.requests[counter.Key] = rateCounter{start: counter.WindowStart, count: counter.Count, previousCount: counter.Previous}
+	}
+	l.mu.Unlock()
+	l.cacheFallback = true
+	l.fallbackStop = make(chan struct{})
+	l.fallbackDone = make(chan struct{})
+	log.Printf("WARN external cache unavailable; rate limits using in-process counters with persisted database snapshots")
+	stop := l.fallbackStop
+	go l.flushMemoryFallback(stop)
+	return nil
+}
+
+func (l *rateLimiter) memoryRateLimitExceeded(key string, limit int, window time.Duration, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, exists := l.requests[key]
+	if !exists || entry.start.IsZero() || limit < 1 || window < time.Second {
+		return false
+	}
+	elapsed := now.Sub(entry.start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	count, previous := entry.count, entry.previousCount
+	if elapsed >= window {
+		if elapsed/window > 1 {
+			return false
+		}
+		previous, count = count, 0
+		elapsed -= window
+	}
+	weighted := float64(previous)*(1-float64(elapsed)/float64(window)) + float64(count)
+	return weighted >= float64(limit)
+}
+
+func (l *rateLimiter) flushMemoryFallback(stop <-chan struct{}) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	defer close(l.fallbackDone)
+	for {
+		select {
+		case <-stop:
+			l.fallbackErr = l.flushRateLimitSnapshot(context.Background())
+			return
+		case <-ticker.C:
+			if err := l.flushRateLimitSnapshot(context.Background()); err != nil {
+				log.Printf("ERROR flush in-process rate-limit counters: %v", err)
+			}
+		}
+	}
+}
+
+func (l *rateLimiter) flushRateLimitSnapshot(ctx context.Context) error {
+	if l.database == nil {
+		return errors.New("database is unavailable for rate-limit counter flush")
+	}
+	l.mu.Lock()
+	counters := make([]database.RateLimitCounter, 0, len(l.requests))
+	for key, counter := range l.requests {
+		if counter.start.IsZero() {
+			continue
+		}
+		counters = append(counters, database.RateLimitCounter{Key: key, Count: counter.count, Previous: counter.previousCount, WindowStart: counter.start})
+	}
+	l.mu.Unlock()
+	return l.database.FlushRateLimitCounters(ctx, counters, time.Now().UTC())
+}
+
+func (l *rateLimiter) Close() error {
+	l.fallbackMu.Lock()
+	stop, done := l.fallbackStop, l.fallbackDone
+	if stop != nil {
+		close(stop)
+		l.fallbackStop = nil
+	}
+	l.fallbackMu.Unlock()
+	if done != nil {
+		<-done
+		return l.fallbackErr
+	}
+	return nil
 }
 
 func rateLimitRetentionWindow(limits config.RateLimitConfig) time.Duration {
@@ -274,16 +449,18 @@ func NewHandlerWithBuildStamp(store *catalog.Catalog, version, buildStamp string
 
 // NewHandlerWithDependencies builds the application handler with persistent owner data.
 type HandlerDependencies struct {
-	Metrics       *metrics.Registry
-	Logger        *logging.Logger
-	Notifications *notifications.Notifier
-	Scheduler     *scheduler.Scheduler
-	Cache         database.Cache
-	I2P           *overlay.I2PManager
-	Tor           *overlay.TorManager
-	EncryptionKey []byte
-	BuildCommit   string
-	BuildDate     string
+	Metrics         *metrics.Registry
+	Logger          *logging.Logger
+	Blocklists      *blocklists.Manager
+	VulnerabilityDB *vulndb.Manager
+	Notifications   *notifications.Notifier
+	Scheduler       *scheduler.Scheduler
+	Cache           database.Cache
+	I2P             *overlay.I2PManager
+	Tor             *overlay.TorManager
+	EncryptionKey   []byte
+	BuildCommit     string
+	BuildDate       string
 }
 
 func NewHandlerWithDependencies(store *catalog.Catalog, version, buildStamp string, limits config.RateLimitConfig, operatorToken string, databaseStore *database.Store, ownerService *owners.Service, baseURL string, trustedProxies config.TrustedProxiesConfig, geoManager *geoip.Manager, geoPolicy geoip.Policy, extras ...HandlerDependencies) http.Handler {
@@ -327,6 +504,7 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 			options.Enabled = false
 			options.EncryptionKey = key
 			options.AppName = strings.TrimSpace(config.Get().Server.Branding.Title)
+			options.SecurityKeyLockPath = filepath.Join(paths.GetDirectories().Config, "security", "report-rotation.lock")
 			if options.AppName == "" {
 				options.AppName = "Quotes"
 			}
@@ -411,8 +589,25 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	}
 	limiter := newRateLimiter(limits)
 	limiter.database = databaseStore
+	if len(extras) > 0 {
+		limiter.cache = extras[0].Cache
+		limiter.blocklists = extras[0].Blocklists
+		limiter.notifier = extras[0].Notifications
+	}
 	if databaseStore != nil {
-		limiter.identitySecret, _ = databaseStore.Secret(context.Background(), "installation_secret")
+		installationSecret, secretErr := databaseStore.Secret(context.Background(), "installation_secret")
+		if secretErr == nil && len(installationSecret) > 0 {
+			limiter.identitySecret = append(limiter.identitySecret[:0], installationSecret...)
+			clear(installationSecret)
+			if err := migrateLegacyRateLimitKeys(context.Background(), databaseStore, limiter); err != nil {
+				log.Printf("WARN could not migrate legacy rate-limit identifiers: %v", err)
+				if clearErr := clearLegacyRateLimitKeys(context.Background(), databaseStore); clearErr != nil {
+					log.Printf("ERROR could not clear legacy rate-limit identifiers: %v", clearErr)
+				}
+			}
+		} else if secretErr != nil {
+			log.Printf("WARN installation_secret unavailable; using process-local rate-limit identity key: %v", secretErr)
+		}
 	}
 	limiter.owners = ownerService
 	limiter.operatorToken = operatorToken
@@ -488,14 +683,22 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 			pages = append(pages, map[string]string{"title": title, "path": page.Path})
 		}
 		content := localizedHelpContent(lang, config.Get().Server.Pages.Help.Content)
-		writeSuccess(w, map[string]interface{}{"title": publicPageTitle(lang, "/server/help"), "content": content, "format": "markdown", "pages": pages})
+		writeSuccess(w, map[string]interface{}{"title": publicPageTitle(lang, "/server/help"), "content": content, "format": "markdown", "pages": pages, "runtime": helpRuntimeData(torManager, i2pManager)})
 	})
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/about", func(w http.ResponseWriter, r *http.Request) {
+		lang := languageFor(r)
 		content, format, ok := operatorPageSource(r, "about")
 		if !ok {
-			content, format = builtInAboutMarkdown(languageFor(r)), "markdown"
+			content, format = builtInAboutMarkdown(lang), "markdown"
 		}
-		writeSuccess(w, map[string]string{"title": publicPageTitle(languageFor(r), "/server/about"), "content": content, "format": format})
+		writeSuccess(w, map[string]any{
+			"title": publicPageTitle(lang, "/server/about"), "content": content, "format": format,
+			"additional_content": operatorHTML(r, "about"),
+			"original_content":   i18n.Translate(lang, "about.original_text"),
+			"version":            version,
+			"build_date":         buildDate,
+			"attribution":        []map[string]string{{"name": "IP Geolocation by DB-IP", "url": "https://db-ip.com/"}},
+		})
 	})
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/terms", func(w http.ResponseWriter, r *http.Request) {
 		content, format, ok := operatorPageSource(r, "terms")
@@ -504,7 +707,9 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 		}
 		writeSuccess(w, map[string]string{"title": publicPageTitle(languageFor(r), "/server/terms"), "content": content, "format": format})
 	})
-	mux.HandleFunc("GET /api/"+apiVersion+"/server/privacy", privacyAPIHandler)
+	mux.HandleFunc("GET /api/"+apiVersion+"/server/privacy", func(w http.ResponseWriter, r *http.Request) {
+		privacyAPIHandler(w, r, contactService != nil && contactService.Enabled())
+	})
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/preferences", func(w http.ResponseWriter, r *http.Request) {
 		writeSuccess(w, preferenceSnapshot(r))
 	})
@@ -544,7 +749,11 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	mux.HandleFunc("GET /rss.xml", feedHandler(store, buildDate, true))
 	mux.HandleFunc("GET /.well-known/llms.txt", llmsHandler(store, apiVersion, mux))
 	mux.HandleFunc("GET /llms.txt", llmsHandler(store, apiVersion, mux))
-	healthRegistry := buildApplicationHealthRegistry(store, geoManager, config.Get().Server.GeoIP.Enabled)
+	var vulnerabilityDB *vulndb.Manager
+	if len(extras) > 0 {
+		vulnerabilityDB = extras[0].VulnerabilityDB
+	}
+	healthRegistry := buildApplicationHealthRegistry(store, geoManager, config.Get().Server.GeoIP.Enabled, extrasBlocklists(extras), config.Get().Server.Security.Blocklists, vulnerabilityDB)
 	health := func(w http.ResponseWriter, r *http.Request) {
 		status := healthStatus(store, version, buildCommit, buildDate, databaseStore, schedulerRunner, i2pManager, torManager, healthRegistry, languageFor(r))
 		accept := r.Header.Get("Accept")
@@ -731,8 +940,10 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 	handler = injectSSRAssets(handler, buildStamp)
 	handler = rememberDiscoveryOrigins(handler, originRegistry)
 	if logger != nil {
-		handler = resolveClientIP(accessLogMiddleware(handler, logger, geoManager), trustedProxies)
+		handler = allowlistedRequests(accessLogMiddleware(handler, logger, geoManager))
+		handler = resolveClientIP(handler, trustedProxies)
 	} else {
+		handler = allowlistedRequests(handler)
 		handler = resolveClientIP(handler, trustedProxies)
 	}
 	handler = noJSBrowser(handler)
@@ -750,7 +961,15 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 			log.Printf("CSRF token signing secret unavailable: %v", err)
 		}
 	}
-	return RecoverMiddleware(withCSRFCookieSecret(healthRequestMiddleware(handler, databaseStore), csrfSigningSecret)), mux
+	wrapped := RecoverMiddleware(withCSRFCookieSecret(healthRequestMiddleware(handler, databaseStore), csrfSigningSecret, databaseStore))
+	return &rateLimiterLifecycleHandler{Handler: wrapped, limiter: limiter}, mux
+}
+
+func extrasBlocklists(extras []HandlerDependencies) *blocklists.Manager {
+	if len(extras) == 0 {
+		return nil
+	}
+	return extras[0].Blocklists
 }
 
 func metricsServiceHandler(registry *metrics.Registry) http.Handler {
@@ -949,11 +1168,34 @@ func requestLimit(next http.Handler) http.Handler {
 
 func limitRequests(next http.Handler, limiter *rateLimiter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowed, _ := r.Context().Value(securityAllowlistContextKey{}).(bool); allowed {
+			next.ServeHTTP(w, r)
+			return
+		}
 		limits := limiter.currentLimits()
 		retention := rateLimitRetentionWindow(limits)
 		identity, ownerIdentity, validBearer := limiter.keyForRequest(r)
-		if limiter.database != nil {
-			lockedOut, lockoutErr := limiter.database.RateLimitExceeded(r.Context(), "ip:"+clientIP(r)+":auth_failures", limits.AuthFailures.Requests, time.Duration(limits.AuthFailures.Window)*time.Second, time.Now())
+		if err := limiter.checkIPSecurity(r.Context(), r, limits, retention); err != nil {
+			if errors.Is(err, errIPAllowlisted) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if errors.Is(err, errBlocklistDenied) && config.Get().Server.Security.Blocklists.Action == "drop" {
+				dropBlockedConnection(w)
+				return
+			}
+			if errors.Is(err, errSecurityDenied) {
+				writeError(w, r, http.StatusForbidden, "IP_BLOCKED", "Request is blocked by server security policy", nil)
+			} else if errors.Is(err, errTokenAbuseLimited) {
+				w.Header().Set("Retry-After", "60")
+				writeRequestError(w, r, http.StatusTooManyRequests, "RATE_LIMITED", "This credential exceeded the abuse protection threshold", nil)
+			} else {
+				writeRequestError(w, r, http.StatusServiceUnavailable, "SECURITY_CHECK_UNAVAILABLE", "Request protection is temporarily unavailable", nil)
+			}
+			return
+		}
+		if limiter.database != nil || limiter.cache != nil {
+			lockedOut, lockoutErr := limiter.rateLimitExceeded(r.Context(), limiter.rateLimitKey("ip:"+clientIP(r), "auth_failures"), limits.AuthFailures.Requests, time.Duration(limits.AuthFailures.Window)*time.Second, time.Now())
 			if lockoutErr != nil {
 				writeRequestError(w, r, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE", "Request protection is temporarily unavailable", nil)
 				return
@@ -992,7 +1234,7 @@ func limitRequests(next http.Handler, limiter *rateLimiter) http.Handler {
 			}{name: "auth_failures", key: "ip:" + clientIP(r), config: limits.AuthFailures})
 		}
 		for _, bucket := range buckets {
-			allowed, retryAfter, err := limiter.allowRequest(r.Context(), bucket.key+":"+bucket.name, bucket.config, retention, time.Now())
+			allowed, retryAfter, err := limiter.allowRequest(r.Context(), limiter.rateLimitKey(bucket.key, bucket.name), bucket.config, retention, time.Now())
 			if err != nil {
 				writeRequestError(w, r, http.StatusServiceUnavailable, "RATE_LIMIT_UNAVAILABLE", "Request protection is temporarily unavailable", nil)
 				return
@@ -1009,6 +1251,222 @@ func limitRequests(next http.Handler, limiter *rateLimiter) http.Handler {
 	})
 }
 
+var errSecurityDenied = errors.New("request denied by IP security policy")
+var errIPAllowlisted = errors.New("request source is allowlisted")
+var errBlocklistDenied = errors.New("request denied by blocklist")
+var errTokenAbuseLimited = errors.New("token request flood limit exceeded")
+
+type securityAllowlistContextKey struct{}
+
+func allowlistedRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if address, err := netip.ParseAddr(clientIP(r)); err == nil {
+			for _, entry := range config.Get().Server.Security.Allowlist {
+				if prefix, parseErr := netip.ParsePrefix(entry.CIDR); parseErr == nil && prefix.Contains(address.Unmap()) {
+					ctx := context.WithValue(r.Context(), securityAllowlistContextKey{}, true)
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (l *rateLimiter) checkIPSecurity(ctx context.Context, r *http.Request, limits config.RateLimitConfig, retention time.Duration) error {
+	if err := l.checkTokenAbuse(ctx, r, limits, config.Get().Server.Security.AbuseDetection); err != nil {
+		return err
+	}
+	address, err := netip.ParseAddr(clientIP(r))
+	if err != nil || !address.IsValid() {
+		return nil
+	}
+	address = address.Unmap()
+	security := config.Get().Server.Security
+	for _, entry := range security.Allowlist {
+		if prefix, parseErr := netip.ParsePrefix(entry.CIDR); parseErr == nil && prefix.Contains(address) {
+			return errIPAllowlisted
+		}
+	}
+	for _, entry := range security.BlockedIPs {
+		if prefix, parseErr := netip.ParsePrefix(entry.CIDR); parseErr == nil && prefix.Contains(address) {
+			return errSecurityDenied
+		}
+	}
+	if l.database != nil {
+		blocked, err := l.database.IsIPBlocked(ctx, address, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return errSecurityDenied
+		}
+	}
+	if security.Blocklists.Enabled && l.blocklists != nil {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			origin = r.Header.Get("Referer")
+		}
+		emails, urls := submittedBlocklistTargets(r)
+		targets := blocklists.Targets{ClientIP: address, Origin: origin, Referer: r.Header.Get("Referer"), Emails: emails, URLs: urls}
+		if source, matched := l.blocklists.MatchTargets(targets); matched {
+			if security.Blocklists.LogBlocked && l.logger != nil {
+				_ = l.logger.Log(logging.KindSecurity, logging.Event{Level: "warn", Message: "security.blocklist_denied", Fields: map[string]any{"event": "security.blocklist_denied", "source": source, "ip": address.String()}})
+			}
+			return errBlocklistDenied
+		}
+	}
+	if !security.AbuseDetection.AutoBlockIP || l.database == nil {
+		return nil
+	}
+	flood := security.AbuseDetection.RequestFlood
+	window, err := time.ParseDuration(flood.Window)
+	if err != nil || window <= 0 {
+		window = time.Minute
+	}
+	multiplier := flood.Multiplier
+	if multiplier < 1 || multiplier > 1000 {
+		multiplier = 10
+	}
+	class := requestRateClass(r)
+	classLimit := l.requestBucket(r, limits)
+	classThreshold := classLimit.Requests * multiplier
+	globalThreshold := limits.GlobalBurst * multiplier
+	windowSeconds := int(window.Seconds())
+	if windowSeconds < 1 {
+		windowSeconds = 1
+	}
+	now := time.Now().UTC()
+	allowed, _, err := l.allowRequest(ctx, l.rateLimitKey("ip:"+address.String(), "abuse_flood:"+class), config.RateLimitBucketConfig{Requests: classThreshold, Window: windowSeconds}, retention, now)
+	if err != nil {
+		return err
+	}
+	globalAllowed, _, err := l.allowRequest(ctx, l.rateLimitKey("ip:"+address.String(), "abuse_flood:global"), config.RateLimitBucketConfig{Requests: globalThreshold, Window: windowSeconds}, retention, now)
+	if err != nil {
+		return err
+	}
+	if allowed && globalAllowed {
+		return nil
+	}
+	duration, err := time.ParseDuration(flood.BlockDuration)
+	if err != nil || duration <= 0 {
+		duration = time.Hour
+	}
+	if err := l.database.PutTemporaryIPBlock(ctx, address, "request_flood", duration, time.Now().UTC()); err != nil {
+		return err
+	}
+	if l.logger != nil {
+		_ = l.logger.Audit(logging.AuditRecord{Event: "abuse.request_flood", Category: "security", Severity: "warn", Actor: logging.Actor{Type: "ip", IP: address.String()}, Details: map[string]any{"endpoint": r.URL.Path, "class": class, "limit": classLimit.Requests, "multiplier": multiplier, "block_duration": duration.String()}, Result: "failure"})
+	}
+	if security.AbuseDetection.AutoAlert && l.notifier != nil && l.notifier.Status().Enabled {
+		recipient := strings.TrimSpace(config.Get().Server.Contact.Admin.Email)
+		if recipient != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = l.notifier.SendTemplate(ctx, "security_alert", recipient, map[string]string{"event": "abuse.request_flood", "ip": address.String(), "details": "Endpoint class " + class + " exceeded the request flood threshold; block duration " + duration.String()})
+		}
+	}
+	return errSecurityDenied
+}
+
+func (l *rateLimiter) checkTokenAbuse(ctx context.Context, r *http.Request, limits config.RateLimitConfig, abuse config.AbuseDetectionConfig) error {
+	identity, _, validBearer := l.keyForRequest(r)
+	if !validBearer {
+		return nil
+	}
+	class := requestRateClass(r)
+	classLimit := l.requestBucket(r, limits)
+	multiplier := abuse.RequestFlood.Multiplier
+	if multiplier < 1 || multiplier > 1000 {
+		multiplier = 10
+	}
+	threshold := classLimit.Requests * multiplier
+	allowed, _, err := l.allowRequest(ctx, l.rateLimitKey("token:"+identity, "token_abuse:"+class), config.RateLimitBucketConfig{Requests: threshold, Window: 60}, time.Minute, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+	if l.logger != nil {
+		_ = l.logger.Audit(logging.AuditRecord{Event: "abuse.token_flood", Category: "security", Severity: "warn", Actor: logging.Actor{Type: "token"}, Details: map[string]any{"class": class, "threshold": threshold}, Result: "failure"})
+	}
+	if abuse.AutoAlert && l.notifier != nil && l.notifier.Status().Enabled {
+		recipient := strings.TrimSpace(config.Get().Server.Contact.Admin.Email)
+		if recipient != "" {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = l.notifier.SendTemplate(notifyCtx, "security_alert", recipient, map[string]string{"event": "abuse.token_flood", "ip": "", "details": "A valid API credential exceeded the token-scoped request threshold for endpoint class " + class})
+		}
+	}
+	return errTokenAbuseLimited
+}
+
+func submittedBlocklistTargets(r *http.Request) ([]string, []string) {
+	if r == nil || r.Body == nil || r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		return nil, nil
+	}
+	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if contentType != "application/json" && contentType != "application/x-www-form-urlencoded" {
+		return nil, nil
+	}
+	payload, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+	if err != nil {
+		return nil, nil
+	}
+	r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(payload), r.Body))
+	if len(payload) > maxRequestBytes {
+		return nil, nil
+	}
+	emails, urls := []string{}, []string{}
+	add := func(key, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		switch strings.ToLower(key) {
+		case "email":
+			emails = append(emails, value)
+		case "url", "reportedurl", "reported_url", "website", "endpoint":
+			urls = append(urls, value)
+		}
+	}
+	if contentType == "application/x-www-form-urlencoded" {
+		values, parseErr := url.ParseQuery(string(payload))
+		if parseErr == nil {
+			for key, entries := range values {
+				for _, value := range entries {
+					add(key, value)
+				}
+			}
+		}
+		return emails, urls
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil {
+		return nil, nil
+	}
+	for key, raw := range fields {
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			add(key, value)
+		}
+	}
+	return emails, urls
+}
+
+func dropBlockedConnection(w http.ResponseWriter) {
+	if hijacker, ok := w.(http.Hijacker); ok {
+		connection, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = connection.Close()
+			return
+		}
+	}
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(http.StatusForbidden)
+}
+
 func (l *rateLimiter) recordRateLimit(r *http.Request, bucket string, limit int) {
 	if l.metrics != nil {
 		l.metrics.RecordRateLimit(bucket, "blocked")
@@ -1018,6 +1476,84 @@ func (l *rateLimiter) recordRateLimit(r *http.Request, bucket string, limit int)
 			"event": "security.rate_limit_exceeded", "ip": clientIP(r), "endpoint": r.URL.Path, "limit": limit,
 		}})
 	}
+}
+
+func (l *rateLimiter) rateLimitKey(identity, endpointClass string) string {
+	secret := l.currentIdentitySecret()
+	defer clear(secret)
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(identity))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(endpointClass))
+	return "hmac:" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (l *rateLimiter) currentIdentitySecret() []byte {
+	if l != nil && l.database != nil {
+		if secret, err := l.database.Secret(context.Background(), "installation_secret"); err == nil && len(secret) == 32 {
+			return secret
+		}
+	}
+	if l == nil {
+		return nil
+	}
+	return append([]byte(nil), l.identitySecret...)
+}
+
+func migrateLegacyRateLimitKeys(ctx context.Context, store *database.Store, limiter *rateLimiter) error {
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, store.MapObjectNames(`SELECT key, count, prev_count, window_start, updated_at FROM rate_limits WHERE key NOT LIKE 'hmac:%'`))
+		if err != nil {
+			return err
+		}
+		type legacyCounter struct {
+			key                             string
+			count, previous, start, updated int64
+		}
+		legacy := make([]legacyCounter, 0)
+		for rows.Next() {
+			var counter legacyCounter
+			if err := rows.Scan(&counter.key, &counter.count, &counter.previous, &counter.start, &counter.updated); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			legacy = append(legacy, counter)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, counter := range legacy {
+			separator := strings.LastIndexByte(counter.key, ':')
+			if separator <= 0 || separator == len(counter.key)-1 {
+				continue
+			}
+			class := counter.key[separator+1:]
+			switch class {
+			case "global_burst", "read", "write", "health", "strict", "auth_failures":
+			default:
+				continue
+			}
+			migratedKey := limiter.rateLimitKey(counter.key[:separator], class)
+			if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO rate_limits (key, count, prev_count, window_start, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET count = MAX(count, excluded.count), prev_count = MAX(prev_count, excluded.prev_count), window_start = MAX(window_start, excluded.window_start), updated_at = MAX(updated_at, excluded.updated_at)`), migratedKey, counter.count, counter.previous, counter.start, counter.updated); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, store.MapObjectNames(`DELETE FROM rate_limits WHERE key = ?`), counter.key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func clearLegacyRateLimitKeys(ctx context.Context, store *database.Store) error {
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`DELETE FROM rate_limits WHERE key NOT LIKE 'hmac:%'`))
+		return err
+	})
 }
 
 func (l *rateLimiter) keyForRequest(r *http.Request) (string, string, bool) {
@@ -1108,6 +1644,10 @@ func metricsRateLimitIdentity(token, path string) (string, bool) {
 
 func geoIPFilter(next http.Handler, manager *geoip.Manager, policy geoip.Policy) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowed, _ := r.Context().Value(securityAllowlistContextKey{}).(bool); allowed {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if manager != nil && policy.Enabled {
 			address, err := netip.ParseAddr(clientIP(r))
 			if err == nil {
@@ -1499,6 +2039,9 @@ func frameAncestorAllowed(r *http.Request) bool {
 }
 
 func csrfExemptPath(path string) bool {
+	if path == "/server/preferences/token/create" {
+		return true
+	}
 	for _, exempt := range config.Get().Server.CSRF.ExemptPaths {
 		if matched, _ := pathpkg.Match(exempt, path); matched {
 			return true
@@ -1817,7 +2360,7 @@ func builtInTermsMarkdown(lang string) string {
 		i18n.Translate(lang, "terms.changes_heading") + "\n\n" + i18n.Translate(lang, "terms.changes") + "\n"
 }
 
-func privacyAPIHandler(w http.ResponseWriter, r *http.Request) {
+func privacyAPIHandler(w http.ResponseWriter, r *http.Request, contactEnabled bool) {
 	serverConfig := config.Get().Server
 	privacy := serverConfig.Privacy
 	lang := languageFor(r)
@@ -1854,8 +2397,22 @@ func privacyAPIHandler(w http.ResponseWriter, r *http.Request) {
 	if trackingName == "" || trackingService(serverConfig.Tracking) == nil {
 		trackingType = ""
 	}
+	dataSummary := i18n.Translate(lang, "privacy.unsold_summary")
+	if privacy.Data.Sold {
+		dataSummary = i18n.Translate(lang, "privacy.sold_summary")
+	}
+	reportingKey := "privacy.reporting_disabled"
+	if contactEnabled {
+		reportingKey = "privacy.reporting_enabled"
+	}
+	tlsKey := "privacy.tls_plain"
+	if requestScheme(r) == "https" {
+		tlsKey = "privacy.tls_secure"
+	}
+	name, email := dpoContact()
 	writeSuccess(w, map[string]interface{}{
-		"summary": map[string]interface{}{"data_stored_on_server": privacy.Data.StoredOnServer, "data_sold": privacy.Data.Sold, "user_control": true},
+		"title":   publicPageTitle(lang, "/server/privacy"),
+		"summary": map[string]interface{}{"text": dataSummary, "data_stored_on_server": privacy.Data.StoredOnServer, "data_sold": privacy.Data.Sold, "user_control": true, "stored_text": i18n.Translate(lang, map[bool]string{true: "privacy.yes", false: "privacy.no"}[privacy.Data.StoredOnServer])},
 		"cookies": map[string]interface{}{
 			"essential":   map[string]interface{}{"enabled": privacy.Cookies.Essential.Enabled, "description": essentialDescription},
 			"preferences": map[string]interface{}{"enabled": privacy.Cookies.Preferences.Enabled, "description": preferencesDescription},
@@ -1865,9 +2422,30 @@ func privacyAPIHandler(w http.ResponseWriter, r *http.Request) {
 		"tracking":    map[string]interface{}{"enabled": trackingType != "", "type": trackingType, "type_name": trackingName},
 		"retention":   map[string]interface{}{"period": period, "export_available": privacy.Retention.ExportAvailable, "deletion_available": privacy.Retention.DeletionAvailable},
 		"third_party": map[string]interface{}{"services": services},
-		"ccpa":        map[string]interface{}{"applicable": privacy.Data.Sold, "opt_out_url": "/server/privacy#ccpa-opt-out", "user_opted_out": ccpaOptedOut(r)},
-		"content":     map[string]interface{}{"consent_message": consentMessage(privacy, lang), "data_usage": privacyDataUsage(privacy, lang)},
+		"ccpa":        map[string]interface{}{"applicable": privacy.Data.Sold, "opt_out_url": "/server/privacy#ccpa-opt-out", "user_opted_out": ccpaOptedOut(r) || gpcOptOut(r), "cookie_opted_out": ccpaOptedOut(r), "gpc_signal": gpcOptOut(r), "checked": ccpaOptedOut(r) || gpcOptOut(r)},
+		"content":     map[string]interface{}{"consent_message": consentMessage(privacy, lang), "data_usage": privacyDataUsage(privacy, lang), "reporting": i18n.Translate(lang, reportingKey), "tls_disclosure": i18n.Translate(lang, tlsKey), "collections_embedded": i18n.Translate(lang, "privacy.collections_embedded"), "no_public_accounts": i18n.Translate(lang, "privacy.no_public_accounts"), "additional_content": operatorHTML(r, "privacy")},
+		"contact": map[string]interface{}{"dpo_name": name, "dpo_email": email, "fallback_message": func() string {
+			if email != "" {
+				return ""
+			}
+			return i18n.Translate(lang, "privacy.no_dpo")
+		}(), "security_reporting_url": requestOrigin(r) + "/server/security"},
 	})
+}
+
+func helpRuntimeData(tor *overlay.TorManager, i2p *overlay.I2PManager) map[string]any {
+	torStatus := overlay.TorStatus{}
+	if tor != nil {
+		torStatus = tor.Status()
+	}
+	i2pStatus := overlay.I2PStatus{}
+	if i2p != nil {
+		i2pStatus = i2p.Status()
+	}
+	return map[string]any{
+		"tor": torStatus,
+		"i2p": map[string]any{"enabled": i2pStatus.Enabled, "running": i2pStatus.Running, "state": i2pStatus.State, "provider": i2pStatus.Provider, "hostname": i2pStatus.Hostname, "backend": i2pStatus.Backend},
+	}
 }
 
 func consentMessage(privacy config.PrivacyConfig, lang string) string {

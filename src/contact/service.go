@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/apimgr/quotes/src/common/i18n"
+	"github.com/apimgr/quotes/src/config"
 )
 
 const securityIDWindow = 48 * time.Hour
@@ -97,17 +98,44 @@ type Options struct {
 	BlockedWords        []string
 	BlockedEmailDomains []string
 	Translate           func(language, key string) string
+	SecurityKeyLockPath string
 }
 
 type Service struct {
 	store              Store
 	opts               Options
 	installationSecret []byte
+	previousSecret     []byte
+	previousUntil      time.Time
+	secretMu           sync.RWMutex
 	mu                 sync.Mutex
 	used               map[string]time.Time
 	limits             map[string]rateEntry
 	strikes            map[string]strikeEntry
 	duplicates         map[string]time.Time
+}
+
+var securityReportKeyRotationMu sync.Mutex
+
+// LockSecurityReportKeyRotation serializes report encryption and persistence
+// with project PGP key rotation. The returned function releases the lock.
+func LockSecurityReportKeyRotation(path string) (func(), error) {
+	securityReportKeyRotationMu.Lock()
+	var once sync.Once
+	if strings.TrimSpace(path) == "" {
+		return func() { once.Do(securityReportKeyRotationMu.Unlock) }, nil
+	}
+	file, err := acquireSecurityRotationLock(path)
+	if err != nil {
+		securityReportKeyRotationMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		once.Do(func() {
+			_ = releaseSecurityRotationLock(file)
+			securityReportKeyRotationMu.Unlock()
+		})
+	}, nil
 }
 
 func (s *Service) mapObjectNames(statement string) string {
@@ -245,7 +273,14 @@ func New(ctx context.Context, store Store, options Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load contact installation secret: %w", err)
 	}
-	s := &Service{store: store, opts: options, installationSecret: installation, used: make(map[string]time.Time), limits: make(map[string]rateEntry), strikes: make(map[string]strikeEntry), duplicates: make(map[string]time.Time)}
+	var previous []byte
+	var previousUntil time.Time
+	if rotationStore, ok := store.(interface {
+		PreviousSecret(context.Context, string) ([]byte, time.Time, error)
+	}); ok {
+		previous, previousUntil, _ = rotationStore.PreviousSecret(ctx, "installation_secret")
+	}
+	s := &Service{store: store, opts: options, installationSecret: installation, previousSecret: previous, previousUntil: previousUntil, used: make(map[string]time.Time), limits: make(map[string]rateEntry), strikes: make(map[string]strikeEntry), duplicates: make(map[string]time.Time)}
 	return s, nil
 }
 
@@ -447,10 +482,10 @@ func firstConfigured(values ...string) string {
 }
 
 func (s *Service) SecurityID(now time.Time) string {
+	current, _, _ := s.currentInstallationSecrets(context.Background(), now)
+	defer clear(current)
 	window := now.UTC().Unix() / int64(securityIDWindow.Seconds())
-	mac := hmac.New(sha256.New, s.installationSecret)
-	_, _ = fmt.Fprintf(mac, "%d", window)
-	return hex.EncodeToString(mac.Sum(nil))[:16]
+	return securityIDFor(current, window)
 }
 
 func (s *Service) ValidateSecurityID(value string, now time.Time) (int64, bool) {
@@ -461,9 +496,18 @@ func (s *Service) ValidateSecurityID(value string, now time.Time) (int64, bool) 
 		return 0, false
 	}
 	current := now.UTC().Unix() / int64(securityIDWindow.Seconds())
+	currentSecret, previousSecret, until := s.currentInstallationSecrets(context.Background(), now)
+	defer clear(currentSecret)
+	defer clear(previousSecret)
+	secrets := [][]byte{currentSecret}
+	if len(previousSecret) == 32 && now.UTC().Before(until) {
+		secrets = append(secrets, previousSecret)
+	}
 	for window := current; window >= current-1; window-- {
-		if subtle.ConstantTimeCompare([]byte(value), []byte(securityIDFor(s.installationSecret, window))) == 1 {
-			return window, true
+		for _, secret := range secrets {
+			if subtle.ConstantTimeCompare([]byte(value), []byte(securityIDFor(secret, window))) == 1 {
+				return window, true
+			}
 		}
 	}
 	return 0, false
@@ -483,7 +527,9 @@ func (s *Service) FormToken(now time.Time) (string, error) {
 	issued := now.UTC().Unix()
 	nonceText := hex.EncodeToString(nonce[:])
 	message := fmt.Sprintf("contact-form|%d|%s", issued, nonceText)
-	return fmt.Sprintf("%d.%s.%s", issued, nonceText, s.sign(s.installationSecret, message)), nil
+	current, _, _ := s.currentInstallationSecrets(context.Background(), now)
+	defer clear(current)
+	return fmt.Sprintf("%d.%s.%s", issued, nonceText, signWithSecret(current, message)), nil
 }
 
 func (s *Service) ConsumeFormToken(value string, now time.Time) bool {
@@ -503,7 +549,7 @@ func (s *Service) ConsumeFormToken(value string, now time.Time) bool {
 		return false
 	}
 	message := fmt.Sprintf("contact-form|%d|%s", issued, parts[1])
-	if !constantHexEqual(parts[2], s.sign(s.installationSecret, message)) {
+	if !s.verifyInstallationSignature(parts[2], message, now) {
 		return false
 	}
 	s.mu.Lock()
@@ -531,7 +577,9 @@ func (s *Service) ReviewToken(fields map[string]string, flags string, now time.T
 	issued, nonceText := now.UTC().Unix(), hex.EncodeToString(nonce[:])
 	fieldHash := normalizedFieldsHash(reviewFields(fields))
 	message := fmt.Sprintf("contact-review|%d|%s|%s|%s", issued, nonceText, flags, fieldHash)
-	return fmt.Sprintf("%d.%s.%s.%s", issued, nonceText, flags, s.sign(s.installationSecret, message)), nil
+	current, _, _ := s.currentInstallationSecrets(context.Background(), now)
+	defer clear(current)
+	return fmt.Sprintf("%d.%s.%s.%s", issued, nonceText, flags, signWithSecret(current, message)), nil
 }
 
 func (s *Service) VerifyReviewToken(value string, fields map[string]string, now time.Time) bool {
@@ -548,7 +596,7 @@ func (s *Service) VerifyReviewToken(value string, fields map[string]string, now 
 		return false
 	}
 	message := fmt.Sprintf("contact-review|%d|%s|%s|%s", issued, parts[1], parts[2], normalizedFieldsHash(reviewFields(fields)))
-	if !constantHexEqual(parts[3], s.sign(s.installationSecret, message)) {
+	if !s.verifyInstallationSignature(parts[3], message, now) {
 		return false
 	}
 	s.mu.Lock()
@@ -566,6 +614,40 @@ func (s *Service) VerifyReviewToken(value string, fields map[string]string, now 
 	}
 	s.used["review:"+parts[1]] = expires
 	return true
+}
+
+func (s *Service) verifyInstallationSignature(signature, message string, now time.Time) bool {
+	current, previous, until := s.currentInstallationSecrets(context.Background(), now)
+	defer clear(current)
+	defer clear(previous)
+	if constantHexEqual(signature, signWithSecret(current, message)) {
+		return true
+	}
+	return len(previous) == 32 && now.UTC().Before(until) && constantHexEqual(signature, signWithSecret(previous, message))
+}
+
+func (s *Service) currentInstallationSecrets(ctx context.Context, now time.Time) ([]byte, []byte, time.Time) {
+	s.secretMu.Lock()
+	defer s.secretMu.Unlock()
+	if current, err := s.store.Secret(ctx, "installation_secret"); err == nil && len(current) == 32 {
+		clear(s.installationSecret)
+		s.installationSecret = current
+		if rotationStore, ok := s.store.(interface {
+			PreviousSecret(context.Context, string) ([]byte, time.Time, error)
+		}); ok {
+			if previous, until, previousErr := rotationStore.PreviousSecret(ctx, "installation_secret"); previousErr == nil {
+				clear(s.previousSecret)
+				s.previousSecret, s.previousUntil = previous, until
+			} else if errors.Is(previousErr, sql.ErrNoRows) {
+				clear(s.previousSecret)
+				s.previousSecret, s.previousUntil = nil, time.Time{}
+			}
+		} else {
+			clear(s.previousSecret)
+			s.previousSecret, s.previousUntil = nil, time.Time{}
+		}
+	}
+	return append([]byte(nil), s.installationSecret...), append([]byte(nil), s.previousSecret...), s.previousUntil
 }
 
 func reviewFields(fields map[string]string) map[string]string {
@@ -701,6 +783,11 @@ func (s *Service) VerifyCaptcha(ctx context.Context, id, answer, response, remot
 }
 
 func (s *Service) StoreSecurityReport(ctx context.Context, report SecurityReport, idWindow int64, statusBases ...string) (SecuritySubmission, error) {
+	releaseKeyLock, err := LockSecurityReportKeyRotation(s.opts.SecurityKeyLockPath)
+	if err != nil {
+		return SecuritySubmission{}, fmt.Errorf("lock project PGP key for report submission: %w", err)
+	}
+	defer releaseKeyLock()
 	if !s.opts.Enabled {
 		return SecuritySubmission{}, errors.New("contact reporting is disabled")
 	}
@@ -752,6 +839,7 @@ func (s *Service) StoreSecurityReport(ctx context.Context, report SecurityReport
 	}); err != nil {
 		return SecuritySubmission{}, err
 	}
+	releaseKeyLock()
 	attachment := append([]byte(nil), bodyEncrypted...)
 	operatorLanguage := s.operatorLanguage()
 	maintainerNotice := s.translateFormat(operatorLanguage, "contact.email.security_operator_body_server_encrypted", map[string]string{"app_name": s.opts.AppName, "fqdn": s.opts.FQDN})
@@ -872,7 +960,9 @@ func nullableCredit(report SecurityReport) interface{} {
 }
 
 func (s *Service) encrypt(plain []byte) ([]byte, error) {
-	block, err := aes.NewCipher(s.opts.EncryptionKey)
+	key := s.currentEncryptionKey()
+	defer clear(key)
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
@@ -889,6 +979,10 @@ func (s *Service) encrypt(plain []byte) ([]byte, error) {
 
 // SecurityReportRecipient decrypts only the researcher's email address for a status notice.
 func SecurityReportRecipient(ctx context.Context, store Store, trackingID string, encryptionKey []byte) (string, error) {
+	if current, err := config.ReadEncryptionKey(config.SecretsFilePath()); err == nil {
+		encryptionKey = current
+		defer clear(current)
+	}
 	if store == nil || len(encryptionKey) != 32 {
 		return "", errors.New("security report contact is unavailable")
 	}
@@ -921,7 +1015,68 @@ func SecurityReportRecipient(ctx context.Context, store Store, trackingID string
 	nonce, sealed := ciphertext[:aead.NonceSize()], ciphertext[aead.NonceSize():]
 	plain, err := aead.Open(nil, nonce, sealed, nil)
 	if err != nil {
-		return "", errors.New("decrypt security report contact")
+		rotationStore, ok := store.(interface {
+			PreviousSecretValue(context.Context, string) (string, time.Time, error)
+		})
+		if !ok {
+			return "", errors.New("decrypt security report contact")
+		}
+		wrapped, until, previousErr := rotationStore.PreviousSecretValue(ctx, "encryption_key")
+		if previousErr != nil || wrapped == "" || !time.Now().UTC().Before(until) {
+			return "", errors.New("decrypt security report contact")
+		}
+		oldText, decryptErr := config.DecryptSecretValue(wrapped, encryptionKey)
+		if decryptErr != nil {
+			return "", errors.New("decrypt security report contact")
+		}
+		oldKey, decodeErr := base64.StdEncoding.DecodeString(oldText)
+		if decodeErr != nil || len(oldKey) != 32 {
+			return "", errors.New("decrypt security report contact")
+		}
+		oldBlock, blockErr := aes.NewCipher(oldKey)
+		clear(oldKey)
+		if blockErr != nil {
+			return "", errors.New("decrypt security report contact")
+		}
+		oldAEAD, aeadErr := cipher.NewGCM(oldBlock)
+		if aeadErr != nil {
+			return "", errors.New("decrypt security report contact")
+		}
+		plain, err = oldAEAD.Open(nil, nonce, sealed, nil)
+		if err != nil {
+			return "", errors.New("decrypt security report contact")
+		}
+		newBlock, blockErr := aes.NewCipher(encryptionKey)
+		if blockErr != nil {
+			clear(plain)
+			return "", errors.New("encrypt security report contact")
+		}
+		newAEAD, aeadErr := cipher.NewGCM(newBlock)
+		if aeadErr != nil {
+			clear(plain)
+			return "", errors.New("encrypt security report contact")
+		}
+		newNonce := make([]byte, newAEAD.NonceSize())
+		if _, err := rand.Read(newNonce); err != nil {
+			clear(plain)
+			return "", err
+		}
+		rotated := newAEAD.Seal(newNonce, newNonce, plain, nil)
+		clear(plain)
+		if err := store.Write(ctx, func(tx *sql.Tx) error {
+			query := `UPDATE security_reports SET contact_enc=? WHERE tracking_id=? AND contact_enc=?`
+			if mapper, ok := store.(interface{ MapObjectNames(string) string }); ok {
+				query = mapper.MapObjectNames(query)
+			}
+			_, err := tx.ExecContext(ctx, query, rotated, trackingID, ciphertext)
+			return err
+		}); err != nil {
+			return "", err
+		}
+		plain, err = newAEAD.Open(nil, newNonce, rotated[newAEAD.NonceSize():], nil)
+		if err != nil {
+			return "", errors.New("decrypt rotated security report contact")
+		}
 	}
 	var contact struct {
 		Email string `json:"email"`
@@ -929,10 +1084,18 @@ func SecurityReportRecipient(ctx context.Context, store Store, trackingID string
 	if err := json.Unmarshal(plain, &contact); err != nil {
 		return "", errors.New("decode security report contact")
 	}
+	defer clear(plain)
 	return strings.TrimSpace(contact.Email), nil
 }
 
-func (s *Service) sign(key []byte, text string) string {
+func (s *Service) currentEncryptionKey() []byte {
+	if key, err := config.ReadEncryptionKey(config.SecretsFilePath()); err == nil {
+		return key
+	}
+	return append([]byte(nil), s.opts.EncryptionKey...)
+}
+
+func signWithSecret(key []byte, text string) string {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(text))
 	return hex.EncodeToString(mac.Sum(nil))

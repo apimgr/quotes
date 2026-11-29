@@ -71,6 +71,43 @@ func TestAuditAppendAndChain(t *testing.T) {
 	}
 }
 
+func TestAuditMirrorRunsAfterAppendWithAuditID(t *testing.T) {
+	auditMirrorState.Lock()
+	auditMirrorState.write = nil
+	auditMirrorState.pending = nil
+	auditMirrorState.buffer = false
+	auditMirrorState.Unlock()
+	t.Cleanup(func() {
+		auditMirrorState.Lock()
+		auditMirrorState.write = nil
+		auditMirrorState.pending = nil
+		auditMirrorState.buffer = false
+		auditMirrorState.Unlock()
+	})
+	dir := t.TempDir()
+	logger, err := Open(Config{Directory: dir, Logs: map[string]KindConfig{KindAudit: {Enabled: boolPointer(true)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	var mirrored AuditRecord
+	if err := SetAuditMirror(func(record AuditRecord) error {
+		if _, err := os.Stat(filepath.Join(dir, "audit.log")); err != nil {
+			return err
+		}
+		mirrored = record
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Audit(AuditRecord{Event: "server.started", Category: "server", Severity: "info", Actor: Actor{Type: "system"}, Result: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if mirrored.ID == "" || mirrored.Details["audit_id"] != mirrored.ID {
+		t.Fatalf("mirror lacks matching audit ID: %#v", mirrored)
+	}
+}
+
 func TestAuditMasking(t *testing.T) {
 	got := sanitizeMap(map[string]any{"email": "person@example.org", "api_token": "secret-value"}, true)
 	if got["email"] != "***@example.org" || got["api_token"] != "[REDACTED]" {

@@ -222,7 +222,7 @@ type Pool struct {
 
 var schemaMigrationErrorsLogged sync.Map
 
-var databaseObjectNames = regexp.MustCompile(`\b(rate_limits|idx_rate_limits_window|audit_log|idx_audit_timestamp|idx_audit_category|idx_audit_actor_ip|idx_audit_target|app_secrets|server_state|health_stats|health_request_hours|scheduler_tasks|scheduler_history|idx_scheduler_history_task|idx_scheduler_history_started|scheduler_commands|backups|idx_backups_created|owners|api_tokens|idx_api_tokens_primary|idx_api_tokens_hash|idx_api_tokens_prefix|idx_api_tokens_owner|idx_api_tokens_active|idx_api_tokens_public_id|security_reports|idx_security_reports_status|security_thanks|captcha_challenges|idx_captcha_challenges_expires)\b`)
+var databaseObjectNames = regexp.MustCompile(`\b(rate_limits|idx_rate_limits_window|audit_log|idx_audit_timestamp|idx_audit_category|idx_audit_actor_ip|idx_audit_target|app_secrets|security_pgp_metadata|server_state|health_stats|health_request_hours|scheduler_tasks|scheduler_history|idx_scheduler_history_task|idx_scheduler_history_started|scheduler_commands|backups|idx_backups_created|owners|api_tokens|idx_api_tokens_primary|idx_api_tokens_hash|idx_api_tokens_prefix|idx_api_tokens_owner|idx_api_tokens_active|idx_api_tokens_public_id|security_reports|idx_security_reports_status|security_thanks|captcha_challenges|idx_captcha_challenges_expires|ip_blocks|idx_ip_blocks_expiry)\b`)
 
 // DatabaseObjectName is the sole mapping for database table and index identifiers.
 func (s *Store) DatabaseObjectName(name string) string {
@@ -383,6 +383,11 @@ func OpenConfiguredForServer(driver, databaseURL, token string, pool Pool, legac
 	}
 	store, err := connector()
 	if err != nil {
+		if strings.EqualFold(strings.TrimSpace(driver), "sqlite") || strings.EqualFold(strings.TrimSpace(driver), "sqlite2") || strings.EqualFold(strings.TrimSpace(driver), "sqlite3") {
+			log.Printf("ERROR local database initialization failed: %v", err)
+		} else {
+			log.Printf("ERROR configured database initialization failed")
+		}
 		store = &Store{reopen: connector}
 		store.setConnectionMaintenance()
 		return store, nil
@@ -617,6 +622,8 @@ func sqliteDSN(path string) (string, error) {
 	return fileURL + "?" + query.Encode(), nil
 }
 
+// Read returns the store-owned read-only handle. Callers close query rows, but
+// only Store.Close closes the returned database handle.
 func (s *Store) Read(ctx context.Context) (*sql.DB, error) {
 	if s == nil {
 		return nil, errors.New("database is unavailable")
@@ -690,13 +697,23 @@ func (s *Store) Snapshot(ctx context.Context, destination string) error {
 }
 
 func (s *Store) Write(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.writeWithTimeout(ctx, writeTimeout, fn)
+}
+
+// WriteLong runs one bounded transaction for operations the specification
+// requires to be atomic across many stored rows.
+func (s *Store) WriteLong(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.writeWithTimeout(ctx, 5*time.Minute, fn)
+}
+
+func (s *Store) writeWithTimeout(ctx context.Context, timeout time.Duration, fn func(*sql.Tx) error) error {
 	if s == nil {
 		return errors.New("database is unavailable")
 	}
 	if fn == nil {
 		return errors.New("write callback cannot be nil")
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
@@ -733,7 +750,58 @@ func isConnectionFailure(err error) bool {
 	return false
 }
 
-// AllowRateLimit atomically counts a request against the current and previous windows.
+// RateLimitCounter is one persisted weighted-window counter.
+type RateLimitCounter struct {
+	Key         string
+	Count       int64
+	Previous    int64
+	WindowStart time.Time
+}
+
+// LoadRateLimitCounters returns the persisted counter snapshot for cache fallback.
+func (s *Store) LoadRateLimitCounters(ctx context.Context) ([]RateLimitCounter, error) {
+	db, err := s.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, s.mapObjectNames(`SELECT key, count, prev_count, window_start FROM rate_limits`))
+	if err != nil {
+		return nil, fmt.Errorf("load rate-limit counters: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	counters := make([]RateLimitCounter, 0)
+	for rows.Next() {
+		var counter RateLimitCounter
+		var windowStart int64
+		if err := rows.Scan(&counter.Key, &counter.Count, &counter.Previous, &windowStart); err != nil {
+			return nil, fmt.Errorf("scan rate-limit counters: %w", err)
+		}
+		counter.WindowStart = time.Unix(windowStart, 0).UTC()
+		counters = append(counters, counter)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate rate-limit counters: %w", err)
+	}
+	return counters, nil
+}
+
+// FlushRateLimitCounters persists the in-process snapshot without moving newer rows backward.
+func (s *Store) FlushRateLimitCounters(ctx context.Context, counters []RateLimitCounter, now time.Time) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		query := s.mapObjectNames(`INSERT INTO rate_limits (key, count, prev_count, window_start, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN excluded.window_start > rate_limits.window_start THEN excluded.count WHEN excluded.window_start = rate_limits.window_start THEN MAX(rate_limits.count, excluded.count) ELSE rate_limits.count END, prev_count = CASE WHEN excluded.window_start > rate_limits.window_start THEN excluded.prev_count WHEN excluded.window_start = rate_limits.window_start THEN MAX(rate_limits.prev_count, excluded.prev_count) ELSE rate_limits.prev_count END, window_start = MAX(rate_limits.window_start, excluded.window_start), updated_at = MAX(rate_limits.updated_at, excluded.updated_at)`)
+		for _, counter := range counters {
+			if strings.TrimSpace(counter.Key) == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, query, counter.Key, counter.Count, counter.Previous, counter.WindowStart.UTC().Unix(), now.UTC().Unix()); err != nil {
+				return fmt.Errorf("flush rate-limit counter: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// RateLimitExceeded atomically counts a request against the current and previous windows.
 func (s *Store) RateLimitExceeded(ctx context.Context, key string, limit int, window time.Duration, now time.Time) (bool, error) {
 	if strings.TrimSpace(key) == "" || limit < 1 || window < time.Second {
 		return false, errors.New("invalid rate limit parameters")
@@ -1122,6 +1190,11 @@ func parseLegacyTimestamp(value string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unparseable timestamp %q", value)
 }
 
+// ParseLegacyTimestamp parses canonical and supported legacy database timestamps.
+func ParseLegacyTimestamp(value string) (time.Time, error) {
+	return parseLegacyTimestamp(value)
+}
+
 func (s *Store) InitializeSecrets(ctx context.Context) error {
 	_, err := s.InitializeSecretsWithReport(ctx)
 	return err
@@ -1229,6 +1302,69 @@ func (s *Store) Secret(ctx context.Context, name string) ([]byte, error) {
 	return decoded, nil
 }
 
+// PreviousSecret returns a grace-period application secret while its recorded
+// deadline is still in the future. It is used only to verify in-flight values.
+func (s *Store) PreviousSecret(ctx context.Context, name string) ([]byte, time.Time, error) {
+	if name != "installation_secret" && name != "cookie_signing_key" {
+		return nil, time.Time{}, errors.New("unknown previous application secret")
+	}
+	readDB, err := s.Read(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var value string
+	var untilText sql.NullString
+	query := s.mapObjectNames(`SELECT value, (SELECT value FROM app_secrets WHERE name=?) FROM app_secrets WHERE name=?`)
+	if err := readDB.QueryRowContext(ctx, query, name+"_previous_until", name+"_previous").Scan(&value, &untilText); err != nil {
+		return nil, time.Time{}, err
+	}
+	if !untilText.Valid {
+		return nil, time.Time{}, sql.ErrNoRows
+	}
+	until, err := time.Parse(time.RFC3339Nano, untilText.String)
+	if err != nil {
+		return nil, time.Time{}, errors.New("previous application secret deadline is invalid")
+	}
+	if !time.Now().UTC().Before(until) {
+		return nil, until, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(decoded) != 32 {
+		return nil, time.Time{}, errors.New("previous application secret is invalid")
+	}
+	return decoded, until, nil
+}
+
+// PreviousSecretValue returns a stored previous-secret representation and its
+// grace deadline. Encryption-key values remain wrapped and must be decrypted
+// with the current key by the caller.
+func (s *Store) PreviousSecretValue(ctx context.Context, name string) (string, time.Time, error) {
+	if name != "installation_secret" && name != "encryption_key" {
+		return "", time.Time{}, errors.New("unknown previous application secret")
+	}
+	readDB, err := s.Read(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var value string
+	var untilText sql.NullString
+	query := s.mapObjectNames(`SELECT value, (SELECT value FROM app_secrets WHERE name=?) FROM app_secrets WHERE name=?`)
+	if err := readDB.QueryRowContext(ctx, query, name+"_previous_until", name+"_previous").Scan(&value, &untilText); err != nil {
+		return "", time.Time{}, err
+	}
+	if !untilText.Valid {
+		return "", time.Time{}, sql.ErrNoRows
+	}
+	until, err := time.Parse(time.RFC3339Nano, untilText.String)
+	if err != nil {
+		return "", time.Time{}, errors.New("previous application secret deadline is invalid")
+	}
+	if !time.Now().UTC().Before(until) {
+		return "", until, nil
+	}
+	return value, until, nil
+}
+
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -1308,6 +1444,7 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_audit_actor_ip ON audit_log(actor_ip)`,
 	`CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id)`,
 	`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS security_pgp_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS server_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS health_stats (id INTEGER PRIMARY KEY CHECK(id=1), requests_total INTEGER NOT NULL DEFAULT 0)`,
 	`INSERT OR IGNORE INTO health_stats(id, requests_total) VALUES(1, 0)`,
@@ -1331,4 +1468,6 @@ var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS security_thanks (tracking_id VARCHAR(32) PRIMARY KEY, credit VARCHAR(120) NOT NULL, severity VARCHAR(16) NOT NULL, disclosed_on DATE NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS captcha_challenges (id VARCHAR(32) PRIMARY KEY, answer_hash VARCHAR(64) NOT NULL, expires_at TIMESTAMP NOT NULL)`,
 	`CREATE INDEX IF NOT EXISTS idx_captcha_challenges_expires ON captcha_challenges(expires_at)`,
+	`CREATE TABLE IF NOT EXISTS ip_blocks (ip VARCHAR(64) PRIMARY KEY, reason TEXT NOT NULL, blocked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, offense_count INTEGER NOT NULL DEFAULT 1, auto_blocked BOOLEAN NOT NULL DEFAULT TRUE)`,
+	`CREATE INDEX IF NOT EXISTS idx_ip_blocks_expiry ON ip_blocks(expires_at)`,
 }

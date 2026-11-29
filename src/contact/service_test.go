@@ -3,6 +3,7 @@ package contact
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -98,6 +99,43 @@ func TestSecurityIDAndFormTokenValidation(t *testing.T) {
 	}
 	if service.ConsumeFormToken(second+"x", now.Add(4*time.Second)) || service.ConsumeFormToken(second, now.Add(13*time.Hour)) {
 		t.Fatal("tampered or expired form token accepted")
+	}
+}
+
+func TestSecurityIDUsesRotatedSecretAndAcceptsPreviousDuringGrace(t *testing.T) {
+	service, store := newTestService(t, DefaultOptions())
+	ctx := context.Background()
+	oldSecret, err := store.Secret(ctx, "installation_secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(oldSecret)
+	now := time.Now().UTC()
+	oldID := service.SecurityID(now)
+	nextSecret := make([]byte, 32)
+	for index := range nextSecret {
+		nextSecret[index] = byte(index + 50)
+	}
+	nowText := now.Format(time.RFC3339Nano)
+	until := now.Add(7 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if err := store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO app_secrets(name,value,updated_at) VALUES('installation_secret_previous',?,?)`, base64.StdEncoding.EncodeToString(oldSecret), nowText); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO app_secrets(name,value,updated_at) VALUES('installation_secret_previous_until',?,?)`, until, nowText); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE app_secrets SET value=?,updated_at=? WHERE name='installation_secret'`, base64.StdEncoding.EncodeToString(nextSecret), nowText)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newID := service.SecurityID(now)
+	if newID == oldID {
+		t.Fatal("new security IDs still use the previous installation secret")
+	}
+	if _, ok := service.ValidateSecurityID(oldID, now); !ok {
+		t.Fatal("previous security ID was rejected during grace")
 	}
 }
 

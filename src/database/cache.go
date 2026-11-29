@@ -49,6 +49,12 @@ type Cache interface {
 	Close() error
 }
 
+// WeightedRateLimitCache is implemented by shared caches that persist window counters.
+type WeightedRateLimitCache interface {
+	AllowRateLimit(context.Context, string, int, time.Duration, time.Duration, time.Time) (bool, time.Duration, error)
+	RateLimitExceeded(context.Context, string, int, time.Duration, time.Time) (bool, error)
+}
+
 // OpenCache creates the configured cache. none and memory never store shared
 // rate-limit counters; callers must keep those in the database instead.
 func OpenCache(ctx context.Context, cfg CacheConfig) (Cache, error) {
@@ -208,6 +214,94 @@ func (c *redisCache) IncrementWindow(ctx context.Context, key string, window tim
 	}
 	const script = `local n=redis.call('INCR', KEYS[1]); if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]); end; return n`
 	return c.client.Eval(ctx, script, []string{c.key(key)}, window.Milliseconds()).Int64()
+}
+
+func (c *redisCache) AllowRateLimit(ctx context.Context, key string, limit int, window, retention time.Duration, now time.Time) (bool, time.Duration, error) {
+	if limit < 1 || window < time.Second {
+		return false, 0, errors.New("invalid rate limit parameters")
+	}
+	windowSeconds := int64(window / time.Second)
+	if retention < 2*window {
+		retention = 2 * window
+	}
+	if retention < time.Hour {
+		retention = time.Hour
+	}
+	const script = `
+local values = redis.call('HMGET', KEYS[1], 'count', 'prev_count', 'window_start')
+local count = tonumber(values[1]) or 0
+local previous = tonumber(values[2]) or 0
+local start = tonumber(values[3]) or tonumber(ARGV[1])
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local elapsed = now - start
+if elapsed < 0 then elapsed = 0 end
+if values[1] == false then count = 1; previous = 0; start = now
+else
+  if elapsed >= window then
+    local passed = math.floor(elapsed / window)
+    if passed == 1 then previous = count else previous = 0 end
+    count = 0
+    start = start + passed * window
+  end
+  count = count + 1
+end
+elapsed = now - start
+if elapsed < 0 then elapsed = 0 end
+local weighted = previous * (1 - elapsed / window) + count
+local allowed = 0
+local retry = 0
+if weighted <= tonumber(ARGV[3]) then allowed = 1
+else
+  local wait = window - elapsed
+  if count <= tonumber(ARGV[3]) and previous > 0 then
+    local weighted_wait = (previous + count - tonumber(ARGV[3])) * window / previous
+    if weighted_wait < wait then wait = weighted_wait end
+  end
+  if wait < 1 then wait = 1 end
+  retry = math.ceil(wait)
+end
+redis.call('HSET', KEYS[1], 'count', count, 'prev_count', previous, 'window_start', start, 'updated_at', now)
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+return {allowed, retry}
+`
+	values, err := c.client.Eval(ctx, script, []string{c.key(key)}, now.UTC().Unix(), windowSeconds, limit, int64(retention/time.Second)).Int64Slice()
+	if err != nil {
+		return false, 0, err
+	}
+	if len(values) != 2 {
+		return false, 0, errors.New("shared cache returned an invalid rate limit result")
+	}
+	return values[0] == 1, time.Duration(values[1]) * time.Second, nil
+}
+
+func (c *redisCache) RateLimitExceeded(ctx context.Context, key string, limit int, window time.Duration, now time.Time) (bool, error) {
+	if limit < 1 || window < time.Second {
+		return false, errors.New("invalid rate limit parameters")
+	}
+	const script = `
+local values = redis.call('HMGET', KEYS[1], 'count', 'prev_count', 'window_start')
+if values[1] == false then return 0 end
+local count = tonumber(values[1])
+local previous = tonumber(values[2]) or 0
+local start = tonumber(values[3])
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local elapsed = now - start
+if elapsed < 0 then elapsed = 0 end
+if elapsed >= window then
+  local passed = math.floor(elapsed / window)
+  if passed > 1 then return 0 end
+  previous = count
+  count = 0
+  elapsed = elapsed - window
+end
+local weighted = previous * (1 - elapsed / window) + count
+if weighted >= tonumber(ARGV[3]) then return 1 end
+return 0
+`
+	result, err := c.client.Eval(ctx, script, []string{c.key(key)}, now.UTC().Unix(), int64(window/time.Second), limit).Int64()
+	return result == 1, err
 }
 func (c *redisCache) Close() error { return c.client.Close() }
 

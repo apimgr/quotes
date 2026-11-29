@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,36 @@ func browserRequest(method, target string, body io.Reader) *http.Request {
 	request := httptest.NewRequest(method, target, body)
 	request.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0")
 	return request
+}
+
+func TestSubmittedBlocklistTargetsPreservesRequestBody(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantEmail   string
+		wantURL     string
+	}{
+		{name: "json report", contentType: "application/json", body: `{"email":"person@blocked.example","reported_url":"https://blocked.example/path"}`, wantEmail: "person@blocked.example", wantURL: "https://blocked.example/path"},
+		{name: "form report", contentType: "application/x-www-form-urlencoded", body: "email=person%40blocked.example&website=https%3A%2F%2Fblocked.example%2Fpath", wantEmail: "person@blocked.example", wantURL: "https://blocked.example/path"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/server/contact", strings.NewReader(test.body))
+			request.Header.Set("Content-Type", test.contentType)
+			emails, urls := submittedBlocklistTargets(request)
+			if len(emails) != 1 || emails[0] != test.wantEmail || len(urls) != 1 || urls[0] != test.wantURL {
+				t.Fatalf("extracted targets = emails %v, URLs %v", emails, urls)
+			}
+			preserved, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(preserved) != test.body {
+				t.Fatalf("request body after inspection = %q, want %q", preserved, test.body)
+			}
+		})
+	}
 }
 
 func TestAccessLogMiddlewareRecordsRequestsAndSuppressesHealthyProbes(t *testing.T) {
@@ -171,6 +202,48 @@ func TestSchemaMigrationMaintenanceHealthAndWriteGate(t *testing.T) {
 	}
 }
 
+func TestPublicNavigationKeepsHelpAndAPIDocsInFooter(t *testing.T) {
+	handler := testHandler(t)
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set("Accept", "text/html")
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("home page status = %d, want %d", response.Code, http.StatusOK)
+	}
+	body := response.Body.String()
+	for _, id := range []string{"navigation", "mobile-navigation"} {
+		start := strings.Index(body, `id="`+id+`"`)
+		if start < 0 {
+			t.Fatalf("page omitted %s", id)
+		}
+		start = strings.LastIndex(body[:start], "<nav")
+		if start < 0 {
+			t.Fatalf("could not locate %s element", id)
+		}
+		end := strings.Index(body[start:], "</nav>")
+		if end < 0 {
+			t.Fatalf("could not close %s element", id)
+		}
+		navigation := body[start : start+end]
+		for _, path := range []string{"/server/help", "/server/docs/swagger"} {
+			if strings.Contains(navigation, `href="`+path+`"`) {
+				t.Errorf("%s contains footer-only link %s", id, path)
+			}
+		}
+	}
+	footerStart := strings.Index(body, `<footer`)
+	if footerStart < 0 {
+		t.Fatal("home page omitted its footer")
+	}
+	footer := body[footerStart:]
+	for _, path := range []string{"/server/help", "/server/docs/swagger"} {
+		if !strings.Contains(footer, `href="`+path+`"`) {
+			t.Errorf("footer omitted %s", path)
+		}
+	}
+}
+
 func TestTrackingDisclosure(t *testing.T) {
 	if got := trackingDisclosure(""); !strings.Contains(got, "No analytics provider") {
 		t.Fatalf("disabled tracking disclosure = %q", got)
@@ -251,6 +324,86 @@ func TestPublicRoutes(t *testing.T) {
 				t.Fatal("public CORS policy is missing")
 			}
 		})
+	}
+}
+
+func TestAboutAPIIncludesPublicPageAttributionAndBuildData(t *testing.T) {
+	handler := testHandler(t)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/about", nil)
+	request.Header.Set("Accept", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("about API status = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Data struct {
+			OriginalContent string              `json:"original_content"`
+			Version         string              `json:"version"`
+			BuildDate       string              `json:"build_date"`
+			Attribution     []map[string]string `json:"attribution"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Data.OriginalContent, "AI assistance") || payload.Data.Version == "" || payload.Data.BuildDate == "" {
+		t.Fatalf("about API omitted attribution or build data: %#v", payload.Data)
+	}
+	if len(payload.Data.Attribution) != 1 || payload.Data.Attribution[0]["url"] != "https://db-ip.com/" {
+		t.Fatalf("about API attribution = %#v", payload.Data.Attribution)
+	}
+}
+
+func TestPrivacyAPIReportsGPCOptOutAndPageDisclosure(t *testing.T) {
+	handler := testHandler(t)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/privacy", nil)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Sec-GPC", "1")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("privacy API status = %d, body=%s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Data struct {
+			CCPA struct {
+				UserOptedOut bool `json:"user_opted_out"`
+				GPCSignal    bool `json:"gpc_signal"`
+			} `json:"ccpa"`
+			Content struct {
+				TLSDisclosure string `json:"tls_disclosure"`
+				Reporting     string `json:"reporting"`
+			} `json:"content"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Data.CCPA.UserOptedOut || !payload.Data.CCPA.GPCSignal {
+		t.Fatalf("privacy API did not honor GPC: %#v", payload.Data.CCPA)
+	}
+	if payload.Data.Content.TLSDisclosure == "" || payload.Data.Content.Reporting == "" {
+		t.Fatalf("privacy API omitted page disclosures: %#v", payload.Data.Content)
+	}
+}
+
+func TestHelpAPIIncludesOverlayRuntimeState(t *testing.T) {
+	handler := testHandler(t)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/help", nil)
+	request.Header.Set("Accept", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var payload struct {
+		Data struct {
+			Runtime map[string]json.RawMessage `json:"runtime"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Data.Runtime) != 2 || len(payload.Data.Runtime["tor"]) == 0 || len(payload.Data.Runtime["i2p"]) == 0 {
+		t.Fatalf("help API runtime data = %#v", payload.Data.Runtime)
 	}
 }
 
@@ -1270,6 +1423,50 @@ func TestRateLimitUsesTokenIdentityAndRequestClasses(t *testing.T) {
 	}
 }
 
+func TestTokenAbuseThrottleIsTokenScoped(t *testing.T) {
+	db, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ownerService, err := owners.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := ownerService.IssuePrimary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCredential, err := ownerService.Validate(context.Background(), first.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ownerService.CreateLinked(context.Background(), ownerCredential, "shared-ip-test", "read", "never")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := config.DefaultConfig().Server.RateLimit
+	limits.Read = config.RateLimitBucketConfig{Requests: 1, Window: 60}
+	limiter := newRateLimiter(limits)
+	limiter.owners = ownerService
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/quotes", nil)
+	request.RemoteAddr = "192.0.2.1:12345"
+	request.Header.Set("Authorization", "Bearer "+first.Token)
+	abuse := config.AbuseDetectionConfig{RequestFlood: config.RequestFloodConfig{Multiplier: 10}}
+	for range 10 {
+		if err := limiter.checkTokenAbuse(context.Background(), request, limits, abuse); err != nil {
+			t.Fatalf("token throttled before exceeding 10x threshold: %v", err)
+		}
+	}
+	if err := limiter.checkTokenAbuse(context.Background(), request, limits, abuse); !errors.Is(err, errTokenAbuseLimited) {
+		t.Fatalf("11th request error = %v, want token-scoped throttle", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+second.Token)
+	if err := limiter.checkTokenAbuse(context.Background(), request, limits, abuse); err != nil {
+		t.Fatalf("second token sharing the same IP was throttled: %v", err)
+	}
+}
+
 func TestRateLimitFailsClosedWhenDatabaseIsUnavailable(t *testing.T) {
 	db, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
 	if err != nil {
@@ -1287,7 +1484,7 @@ func TestRateLimitFailsClosedWhenDatabaseIsUnavailable(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/quotes", nil)
 	request.RemoteAddr = "192.0.2.8:12345"
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "RATE_LIMIT_UNAVAILABLE") {
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "SECURITY_CHECK_UNAVAILABLE") {
 		t.Fatalf("unavailable limiter response = %d %s", response.Code, response.Body.String())
 	}
 }
@@ -1302,6 +1499,54 @@ func TestRateLimitRetentionWindowCoversBothWeightedWindows(t *testing.T) {
 	}
 	if got, want := rateLimitRetentionWindow(limits), 4*time.Hour; got != want {
 		t.Fatalf("rate-limit retention = %s, want %s", got, want)
+	}
+}
+
+func TestRateLimitStorageKeysAreHMACsOfIdentityAndClass(t *testing.T) {
+	limiter := newRateLimiter(config.DefaultConfig().Server.RateLimit)
+	first := limiter.rateLimitKey("ip:192.0.2.10", "read")
+	if strings.Contains(first, "192.0.2.10") || !strings.HasPrefix(first, "hmac:") {
+		t.Fatalf("rate-limit storage key exposed its identity: %q", first)
+	}
+	if got := limiter.rateLimitKey("ip:192.0.2.10", "read"); got != first {
+		t.Fatal("same identity and endpoint class produced different keys")
+	}
+	if got := limiter.rateLimitKey("ip:192.0.2.10", "write"); got == first {
+		t.Fatal("endpoint classes shared the same storage key")
+	}
+}
+
+func TestRateLimitCacheFallbackLoadsAndFlushesDatabaseSnapshot(t *testing.T) {
+	db, err := database.OpenSQLite(filepath.Join(t.TempDir(), "server.db"), database.Pool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	})
+	limiter := newRateLimiter(config.DefaultConfig().Server.RateLimit)
+	limiter.database = db
+	key := limiter.rateLimitKey("ip:192.0.2.33", "read")
+	now := time.Now().UTC()
+	if _, _, err := db.AllowRateLimit(context.Background(), key, 10, time.Minute, 48*time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := limiter.activateMemoryFallback(context.Background(), fmt.Errorf("cache unavailable")); err != nil {
+		t.Fatal(err)
+	}
+	if !limiter.memoryRateLimitExceeded(key, 1, time.Minute, now.Add(time.Second)) {
+		t.Fatal("memory fallback did not load the persisted rate-limit counter")
+	}
+	if allowed, _ := limiter.allow(key, 2, time.Minute, 48*time.Hour, now.Add(time.Second)); !allowed {
+		t.Fatal("memory fallback unexpectedly rejected a request below the limit")
+	}
+	if err := limiter.Close(); err != nil {
+		t.Fatalf("flush rate-limit fallback on close: %v", err)
+	}
+	if exceeded, err := db.RateLimitExceeded(context.Background(), key, 2, time.Minute, now.Add(2*time.Second)); err != nil || !exceeded {
+		t.Fatalf("database did not receive the in-memory counter flush: exceeded=%t err=%v", exceeded, err)
 	}
 }
 
@@ -1557,9 +1802,13 @@ func TestOwnerTokenWebAndAPIRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	viewCookie, err := ownerService.SignTokenView(context.Background(), "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
 	page := browserRequest(http.MethodGet, "/server/preferences/tokens?message=Ready", nil)
 	page.AddCookie(&http.Cookie{Name: ownerCookieName, Value: primary})
-	page.AddCookie(&http.Cookie{Name: tokenViewCookieName, Value: "primary"})
+	page.AddCookie(&http.Cookie{Name: tokenViewCookieName, Value: viewCookie})
 	pageResponse := httptest.NewRecorder()
 	mux.ServeHTTP(pageResponse, page)
 	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), primary) || !strings.Contains(pageResponse.Body.String(), "Ready") || pageResponse.Header().Get("Cache-Control") != "no-store" {

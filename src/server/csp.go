@@ -246,10 +246,14 @@ func allowSecurityReport(ctx context.Context, limiter *rateLimiter, ip string, c
 	if cfg.RateLimitPerIPBurst < 1 {
 		cfg.RateLimitPerIPBurst = 10
 	}
-	if limiter == nil || len(limiter.identitySecret) == 0 {
+	if limiter == nil {
 		return false, time.Minute
 	}
-	secret := limiter.identitySecret
+	secret := limiter.currentIdentitySecret()
+	if len(secret) == 0 {
+		return false, time.Minute
+	}
+	defer clear(secret)
 	makeKey := func(class string) string {
 		mac := hmac.New(sha256.New, secret)
 		_, _ = mac.Write([]byte(class + "\x00" + ip))

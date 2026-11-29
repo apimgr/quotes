@@ -1,13 +1,19 @@
 package config
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,8 +186,14 @@ type ServerConfig struct {
 }
 
 type MaintenanceConfig struct {
-	SelfHealing SelfHealingConfig `yaml:"self_healing"`
-	Notify      MaintenanceNotifyConfig `yaml:"notify"`
+	SelfHealing SelfHealingConfig        `yaml:"self_healing"`
+	Cleanup     MaintenanceCleanupConfig `yaml:"cleanup"`
+	Notify      MaintenanceNotifyConfig  `yaml:"notify"`
+}
+
+type MaintenanceCleanupConfig struct {
+	DiskThreshold    int `yaml:"disk_threshold"`
+	LogRetentionDays int `yaml:"log_retention_days"`
 }
 
 type MaintenanceNotifyConfig struct {
@@ -287,8 +299,7 @@ type RestoreConfig struct {
 	MaxArchiveSize  string `yaml:"max_archive_size"`
 	MaxExpandedSize string `yaml:"max_expanded_size"`
 	MaxFiles        int    `yaml:"max_files"`
-	MaxFileSize     string `yaml:"max_file_size"`
-	MaxRatio        int    `yaml:"max_ratio"`
+	MaxPathLength   int    `yaml:"max_path_length"`
 }
 
 type ComplianceConfig struct {
@@ -389,26 +400,83 @@ type PrivacyButtonsConfig struct {
 }
 
 type SSLConfig struct {
+	Enabled     bool              `yaml:"enabled"`
 	Cert        string            `yaml:"cert"`
 	Key         string            `yaml:"key"`
+	MinVersion  string            `yaml:"min_version"`
 	LetsEncrypt LetsEncryptConfig `yaml:"letsencrypt"`
 }
 
 type LetsEncryptConfig struct {
-	DNSCredentials string `yaml:"dns_credentials"`
+	Enabled        bool              `yaml:"enabled"`
+	Email          string            `yaml:"email"`
+	Challenge      string            `yaml:"challenge"`
+	Staging        bool              `yaml:"staging"`
+	DNSProvider    string            `yaml:"dns_provider"`
+	DNSCredentials map[string]string `yaml:"dns_credentials"`
 }
 
 type ServerSecurityConfig struct {
-	EncryptionKey        string `yaml:"encryption_key"`
-	EncryptionKeyVersion int    `yaml:"encryption_key_version"`
+	EncryptionKey        string                `yaml:"encryption_key"`
+	EncryptionKeyVersion int                   `yaml:"encryption_key_version"`
+	Blocklists           BlocklistsConfig      `yaml:"blocklists"`
+	BlockedIPs           []IPNetworkConfig     `yaml:"blocked_ips"`
+	Allowlist            []IPNetworkConfig     `yaml:"allowlist"`
+	AbuseDetection       AbuseDetectionConfig  `yaml:"abuse_detection"`
+	Reports              SecurityReportsConfig `yaml:"reports"`
+}
+
+type IPNetworkConfig struct {
+	CIDR        string `yaml:"cidr"`
+	Description string `yaml:"description,omitempty"`
+}
+
+type BlocklistsConfig struct {
+	Enabled       bool                    `yaml:"enabled"`
+	AutoUpdate    bool                    `yaml:"auto_update"`
+	Action        string                  `yaml:"action"`
+	RejectMessage string                  `yaml:"reject_message"`
+	LogBlocked    bool                    `yaml:"log_blocked"`
+	ExtraSources  []BlocklistSourceConfig `yaml:"extra_sources"`
+}
+
+type BlocklistSourceConfig struct {
+	ID      string `yaml:"id"`
+	Type    string `yaml:"type"`
+	URL     string `yaml:"url"`
+	Enabled *bool  `yaml:"enabled"`
+}
+
+type AbuseDetectionConfig struct {
+	RequestFlood RequestFloodConfig `yaml:"request_flood"`
+	AutoBlockIP  bool               `yaml:"auto_block_ip"`
+	AutoAlert    bool               `yaml:"auto_alert"`
+}
+
+type RequestFloodConfig struct {
+	Multiplier    int    `yaml:"multiplier"`
+	Window        string `yaml:"window"`
+	BlockDuration string `yaml:"block_duration"`
+}
+
+type SecurityReportsConfig struct {
+	RetentionDays int `yaml:"retention_days"`
 }
 
 type DataConfig struct {
-	CVE CVEConfig `yaml:"cve"`
+	CVE   CVEConfig   `yaml:"cve"`
+	Trivy TrivyConfig `yaml:"trivy"`
 }
 
 type CVEConfig struct {
-	APIKey string `yaml:"api_key"`
+	Source      string `yaml:"source"`
+	FilterByCPE bool   `yaml:"filter_by_cpe"`
+	APIKey      string `yaml:"api_key"`
+}
+
+type TrivyConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Source  string `yaml:"source"`
 }
 
 // BrandingConfig holds operator supplied page content.
@@ -512,8 +580,12 @@ type MetricsLokiConfig struct {
 }
 
 type ServerNotificationsConfig struct {
-	WebUI WebUINotificationsConfig `yaml:"webui"`
-	Email EmailConfig              `yaml:"email"`
+	WebUI   WebUINotificationsConfig  `yaml:"webui"`
+	Email   EmailConfig               `yaml:"email"`
+	DiskLow DiskLowNotificationConfig `yaml:"disk_low"`
+}
+type DiskLowNotificationConfig struct {
+	ThresholdPercent int `yaml:"threshold_percent"`
 }
 type WebUINotificationsConfig struct {
 	Position        string `yaml:"position"`
@@ -683,12 +755,13 @@ type WebRobotsConfig struct {
 
 // WebSecurityConfig contains security settings
 type WebSecurityConfig struct {
-	Admin         string `yaml:"admin"`
-	CORS          string `yaml:"cors"`
-	ReportURL     string `yaml:"report_url"`
-	PublishPGPKey bool   `yaml:"publish_pgp_key"`
-	Expires       string `yaml:"expires"`
-	Policy        string `yaml:"policy"`
+	Admin         string   `yaml:"admin"`
+	CORS          string   `yaml:"cors"`
+	ReportURL     string   `yaml:"report_url"`
+	PublishPGPKey bool     `yaml:"publish_pgp_key"`
+	Keyservers    []string `yaml:"keyservers"`
+	Expires       string   `yaml:"expires"`
+	Policy        string   `yaml:"policy"`
 }
 
 var (
@@ -731,8 +804,9 @@ func DefaultConfig() *Config {
 			Update:         UpdateConfig{Branch: "stable", AutoInstall: false, DeferDays: 0, CLIMinVersion: ""},
 			Tokens:         TokenPolicyConfig{MaxLinked: 25, CookieMaxAge: "1y", IdlePurgeDays: 0},
 			TrustedProxies: TrustedProxiesConfig{Additional: []string{}, ClientIPHeader: "auto"},
+			SSL:            SSLConfig{Enabled: false, MinVersion: "TLS1.2", LetsEncrypt: LetsEncryptConfig{Enabled: false, Challenge: "http-01"}},
 			Backup:         BackupConfig{Retention: BackupRetentionConfig{MaxBackups: 1, MaxTotalSize: "10%"}},
-			Restore:        RestoreConfig{MaxArchiveSize: "1G", MaxExpandedSize: "4G", MaxFiles: 10000, MaxFileSize: "512M", MaxRatio: 100},
+			Restore:        RestoreConfig{MaxArchiveSize: "20GB", MaxExpandedSize: "50GB", MaxFiles: 1000000, MaxPathLength: 4096},
 			Privacy: PrivacyConfig{
 				Data: PrivacyDataConfig{
 					StoredOnServer: true,
@@ -761,8 +835,9 @@ func DefaultConfig() *Config {
 				Loki: MetricsLokiConfig{MaxEntries: 1000, MaxAge: "1h"},
 			},
 			Notifications: ServerNotificationsConfig{
-				WebUI: WebUINotificationsConfig{Position: "top-right", Duration: 3, WarningDuration: 5},
-				Email: EmailConfig{SMTP: SMTPConfig{Port: "587", TLS: "auto"}},
+				WebUI:   WebUINotificationsConfig{Position: "top-right", Duration: 3, WarningDuration: 5},
+				Email:   EmailConfig{SMTP: SMTPConfig{Port: "587", TLS: "auto"}},
+				DiskLow: DiskLowNotificationConfig{ThresholdPercent: 85},
 			},
 			Pages: PagesConfig{Help: HelpPagesConfig{
 				Content: "# Using Quotes\n\nBrowse all collections at `/`, filter with `category` and `author`, open a quote ID, or request `/random`. The same read-only records are available through REST, GraphQL, MCP, and the `quotes` CLI.\n\n## REST examples\n\n- `GET /api/v1/quotes?category=programming` lists programming quotes.\n- `GET /api/v1/quotes/random?category=dadjokes` selects a random dad joke.\n- `GET /api/v1/quotes/1` retrieves one quote by ID.\n- `GET /api/v1/categories` lists collection counts.\n\n## GraphQL\n\nSend a read-only query to `POST /api/v1/server/graphql`, for example `{ randomQuote { id quote author category } }`.\n\n## FAQ\n\n- **Can I submit a quote?** No. Collections are distributed with application releases.\n- **Do reads require an account?** No. The public quote API is read-only and has no user accounts.\n- **Where are the API schemas?** See the [OpenAPI reference](/server/docs/swagger) and [GraphQL explorer](/server/docs/graphql).",
@@ -790,13 +865,20 @@ func DefaultConfig() *Config {
 				AuthFailures: RateLimitBucketConfig{Requests: 5, Window: 900},
 				GlobalBurst:  240,
 			},
+			Security: ServerSecurityConfig{
+				Blocklists: BlocklistsConfig{Enabled: true, AutoUpdate: true, Action: "reject", LogBlocked: true, ExtraSources: []BlocklistSourceConfig{}},
+				BlockedIPs: []IPNetworkConfig{}, Allowlist: []IPNetworkConfig{},
+				AbuseDetection: AbuseDetectionConfig{RequestFlood: RequestFloodConfig{Multiplier: 10, Window: "60s", BlockDuration: "1h"}, AutoBlockIP: true, AutoAlert: true},
+				Reports:        SecurityReportsConfig{RetentionDays: 365},
+			},
 			Maintenance: MaintenanceConfig{
 				SelfHealing: SelfHealingConfig{RetryInterval: "30s", MaxAttempts: 0},
+				Cleanup:     MaintenanceCleanupConfig{DiskThreshold: 90, LogRetentionDays: 7},
 				Notify:      MaintenanceNotifyConfig{OnEnter: true, OnExit: true},
 			},
-			I18N:        defaultI18NConfig(),
-			Database:    DatabaseConfig{Driver: "sqlite", URL: filepath.Join(paths.GetDirectories().Database, "server.db")},
-			Cache:       CacheConfig{Type: "memory", Host: "localhost", Port: 6379, TLSSkipVerify: true, PoolSize: 10, MinIdle: 2, Timeout: "5s", Prefix: "quotes:", TTL: "1h"},
+			I18N:     defaultI18NConfig(),
+			Database: DatabaseConfig{Driver: "sqlite", URL: filepath.Join(paths.GetDirectories().Database, "server.db")},
+			Cache:    CacheConfig{Type: "memory", Host: "localhost", Port: 6379, TLSSkipVerify: true, PoolSize: 10, MinIdle: 2, Timeout: "5s", Prefix: "quotes:", TTL: "1h"},
 		},
 		WebUI: WebUIConfig{
 			Theme:   "dark",
@@ -813,7 +895,7 @@ func DefaultConfig() *Config {
 		},
 		Web: WebConfig{
 			LLMS:     LLMSConfig{IncludeEndpoints: true, IncludeSchemas: false, CustomSections: []LLMSCustomSection{}},
-			Security: WebSecurityConfig{ReportURL: "https://github.com/apimgr/quotes/security/advisories/new", PublishPGPKey: false},
+			Security: WebSecurityConfig{ReportURL: "https://github.com/apimgr/quotes/security/advisories/new", PublishPGPKey: false, Keyservers: []string{"keys.openpgp.org"}},
 			Sitemap:  SitemapConfig{MaxURLs: 50000, IncludeImages: false},
 			CSP:      CSPConfig{Enabled: true, ReportsEnabled: true, ReportsSampleRate: 1},
 			Reports:  ReportsConfig{RateLimitPerMinute: 60, RateLimitPerIPBurst: 10},
@@ -826,6 +908,7 @@ func DefaultConfig() *Config {
 			},
 			HSTS: HSTSConfig{Enabled: true, MaxAgeSeconds: 63072000, IncludeSubdomains: true, Preload: true},
 		},
+		Data: DataConfig{CVE: CVEConfig{Source: "https://services.nvd.nist.gov/rest/json/cves/2.0", FilterByCPE: false}, Trivy: TrivyConfig{Enabled: false, Source: "ghcr.io/aquasecurity/trivy-db:2"}},
 		WebSecurity: WebSecurityConfig{
 			Admin: "",
 			CORS:  "*",
@@ -921,10 +1004,12 @@ func defaultSchedulerConfig() SchedulerConfig {
 			"cve_update":       {Schedule: "0 5 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
 			"update_check":     {Schedule: "0 6 * * *", Enabled: true},
 			"token_cleanup":    {Schedule: "@every 15m", Enabled: true},
+			"ip_block_cleanup": {Schedule: "@every 1m", Enabled: true},
 			"log_rotation":     {Schedule: "0 0 * * *", Enabled: true},
 			"backup_daily":     {Schedule: "0 2 * * *", Enabled: true},
 			"backup_hourly":    {Schedule: "@hourly", Enabled: false},
 			"disk_check":       {Schedule: "@every 5m", Enabled: true},
+			"database_check":   {Schedule: "@every 1m", Enabled: true},
 			"healthcheck_self": {Schedule: "@every 5m", Enabled: true},
 			"tor_health":       {Schedule: "@every 10m", Enabled: true},
 			"i2p_health":       {Schedule: "@every 10m", Enabled: true},
@@ -971,10 +1056,14 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("failed to create default config: %w", err)
 		}
 		loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
+		dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 		if err := migrateAreaConfig(path); err != nil {
 			log.Printf("WARN automatic configuration area migration skipped: %v", err)
 		} else {
 			cfg = reloadConfigLayers(path, cfg)
+		}
+		if len(dnsCredentialInput) > 0 {
+			cfg.Server.SSL.LetsEncrypt.DNSCredentials = dnsCredentialInput
 		}
 		if err := loadSecretsWithFallback(cfg, filepath.Join(filepath.Dir(path), "secrets.yml"), func() *Config {
 			if previousPath == path {
@@ -993,6 +1082,8 @@ func Load(path string) (*Config, error) {
 		if err := validateMaintenanceConfig(cfg); err != nil {
 			return nil, err
 		}
+		validateServerSecurityConfig(cfg)
+		validateBackupConfig(cfg)
 		cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
 		validateTrackingConfig(cfg)
 		validateI18NConfig(cfg)
@@ -1028,10 +1119,14 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
+	dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 	if err := migrateAreaConfig(path); err != nil {
 		log.Printf("WARN automatic configuration area migration skipped: %v", err)
 	} else {
 		cfg = reloadConfigLayers(path, cfg)
+	}
+	if len(dnsCredentialInput) > 0 {
+		cfg.Server.SSL.LetsEncrypt.DNSCredentials = dnsCredentialInput
 	}
 	if err := loadSecretsWithFallback(cfg, filepath.Join(filepath.Dir(path), "secrets.yml"), func() *Config {
 		if previousPath == path {
@@ -1050,6 +1145,8 @@ func Load(path string) (*Config, error) {
 	if err := validateMaintenanceConfig(cfg); err != nil {
 		return nil, err
 	}
+	validateServerSecurityConfig(cfg)
+	validateBackupConfig(cfg)
 	cfg.Server.Backup.Encryption.Enabled = cfg.Server.Backup.EncryptionPassword != ""
 	validateTrackingConfig(cfg)
 	validateI18NConfig(cfg)
@@ -1093,6 +1190,19 @@ func validateSchedulerTaskTimeouts(cfg *Config) error {
 }
 
 func validateMaintenanceConfig(cfg *Config) error {
+	if cfg.Server.Notifications.DiskLow.ThresholdPercent < 1 || cfg.Server.Notifications.DiskLow.ThresholdPercent > 100 {
+		log.Printf("WARN invalid server.notifications.disk_low.threshold_percent; using 85")
+		cfg.Server.Notifications.DiskLow.ThresholdPercent = 85
+	}
+	cleanup := &cfg.Server.Maintenance.Cleanup
+	if cleanup.DiskThreshold < 1 || cleanup.DiskThreshold > 100 {
+		log.Printf("WARN invalid server.maintenance.cleanup.disk_threshold; using 90")
+		cleanup.DiskThreshold = 90
+	}
+	if cleanup.LogRetentionDays < 1 {
+		log.Printf("WARN invalid server.maintenance.cleanup.log_retention_days; using 7")
+		cleanup.LogRetentionDays = 7
+	}
 	settings := &cfg.Server.Maintenance.SelfHealing
 	if strings.TrimSpace(settings.RetryInterval) == "" {
 		settings.RetryInterval = "30s"
@@ -1107,6 +1217,139 @@ func validateMaintenanceConfig(cfg *Config) error {
 		settings.MaxAttempts = 0
 	}
 	return nil
+}
+
+func validateServerSecurityConfig(cfg *Config) {
+	settings := &cfg.Server.Security
+	if settings.Blocklists.Action != "reject" && settings.Blocklists.Action != "drop" {
+		log.Printf("WARN invalid server.security.blocklists.action; using reject")
+		settings.Blocklists.Action = "reject"
+	}
+	if settings.Blocklists.ExtraSources == nil {
+		settings.Blocklists.ExtraSources = []BlocklistSourceConfig{}
+	}
+	validSources := settings.Blocklists.ExtraSources[:0]
+	seenSourceIDs := map[string]bool{"firehol_level1": true}
+	for index, source := range settings.Blocklists.ExtraSources {
+		id := strings.TrimSpace(source.ID)
+		validID := id != "" && !seenSourceIDs[id]
+		for _, char := range id {
+			validID = validID && ((char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') || char == '_')
+		}
+		parsedURL, urlErr := url.Parse(strings.TrimSpace(source.URL))
+		validType := source.Type == "ip" || source.Type == "domain"
+		if !validID || !validType || urlErr != nil || parsedURL.Scheme != "https" || parsedURL.Host == "" {
+			log.Printf("WARN invalid server.security.blocklists.extra_sources[%d]; skipping invalid id, type or HTTPS URL", index)
+			continue
+		}
+		source.ID = id
+		seenSourceIDs[id] = true
+		validSources = append(validSources, source)
+	}
+	settings.Blocklists.ExtraSources = validSources
+	settings.BlockedIPs = validateIPNetworkList("server.security.blocked_ips", settings.BlockedIPs)
+	settings.Allowlist = validateIPNetworkList("server.security.allowlist", settings.Allowlist)
+	if settings.Reports.RetentionDays < 1 {
+		log.Printf("WARN invalid server.security.reports.retention_days; using 365")
+		settings.Reports.RetentionDays = 365
+	}
+	flood := &settings.AbuseDetection.RequestFlood
+	if flood.Multiplier < 1 || flood.Multiplier > 1000 {
+		log.Printf("WARN invalid server.security.abuse_detection.request_flood.multiplier; using 10")
+		flood.Multiplier = 10
+	}
+	if duration, err := time.ParseDuration(flood.Window); err != nil || duration <= 0 {
+		log.Printf("WARN invalid server.security.abuse_detection.request_flood.window; using 60s")
+		flood.Window = "60s"
+	}
+	if duration, err := time.ParseDuration(flood.BlockDuration); err != nil || duration <= 0 {
+		log.Printf("WARN invalid server.security.abuse_detection.request_flood.block_duration; using 1h")
+		flood.BlockDuration = "1h"
+	}
+	webSecurity := &cfg.Web.Security
+	validKeyservers := webSecurity.Keyservers[:0]
+	for index, host := range webSecurity.Keyservers {
+		host = strings.TrimSpace(strings.ToLower(host))
+		if host == "" || strings.ContainsAny(host, ":/?#@ \\[]") {
+			log.Printf("WARN invalid web.security.keyservers[%d]; skipping invalid host", index)
+			continue
+		}
+		webSecurity.Keyservers = append(validKeyservers, host)
+		validKeyservers = webSecurity.Keyservers
+	}
+	webSecurity.Keyservers = validKeyservers
+}
+
+func validateIPNetworkList(name string, entries []IPNetworkConfig) []IPNetworkConfig {
+	valid := entries[:0]
+	for index, entry := range entries {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(entry.CIDR))
+		if err != nil {
+			if address, addressErr := netip.ParseAddr(strings.TrimSpace(entry.CIDR)); addressErr == nil {
+				prefix = netip.PrefixFrom(address, address.BitLen())
+			} else {
+				log.Printf("WARN invalid %s[%d].cidr; skipping entry", name, index)
+				continue
+			}
+		}
+		entry.CIDR = prefix.Masked().String()
+		valid = append(valid, entry)
+	}
+	return valid
+}
+
+func validateBackupConfig(cfg *Config) {
+	retention := &cfg.Server.Backup.Retention
+	if retention.MaxBackups < 1 {
+		log.Printf("WARN invalid server.backup.retention.max_backups; using default 1")
+		retention.MaxBackups = 1
+	} else if retention.MaxBackups > 7 {
+		log.Printf("WARN server.backup.retention.max_backups exceeds recommended 7")
+	}
+	for _, item := range []struct {
+		name        string
+		value       *int
+		maximum     int
+		recommended int
+	}{
+		{name: "keep_weekly", value: &retention.KeepWeekly, maximum: 52, recommended: 8},
+		{name: "keep_monthly", value: &retention.KeepMonthly, maximum: 12, recommended: 12},
+		{name: "keep_yearly", value: &retention.KeepYearly, maximum: 10, recommended: 2},
+	} {
+		if *item.value < 0 || *item.value > item.maximum {
+			log.Printf("WARN invalid server.backup.retention.%s; using default 0", item.name)
+			*item.value = 0
+		} else if *item.value > item.recommended {
+			log.Printf("WARN server.backup.retention.%s exceeds recommended %d", item.name, item.recommended)
+		}
+	}
+	if !validBackupRetentionSize(retention.MaxTotalSize) {
+		log.Printf("WARN invalid server.backup.retention.max_total_size; using default 10%%")
+		retention.MaxTotalSize = "10%"
+	}
+	if strings.TrimSpace(retention.MaxTotalSize) == "" {
+		retention.MaxTotalSize = "10%"
+	}
+}
+
+func validBackupRetentionSize(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "", "0", "false", "no", "none", "disable", "disabled", "off":
+		return true
+	}
+	if strings.HasSuffix(value, "%") {
+		percentage, err := strconv.Atoi(strings.TrimSuffix(value, "%"))
+		return err == nil && percentage >= 1 && percentage <= 100
+	}
+	for _, suffix := range []string{"kib", "mib", "gib", "tib", "kb", "mb", "gb", "tb", "b", "k", "m", "g", "t"} {
+		if strings.HasSuffix(value, suffix) {
+			value = strings.TrimSpace(strings.TrimSuffix(value, suffix))
+			break
+		}
+	}
+	amount, err := strconv.ParseFloat(value, 64)
+	return err == nil && amount >= 0 && amount <= float64(^uint64(0)>>1)
 }
 
 func reloadConfigLayers(path string, fallback *Config) *Config {
@@ -1235,7 +1478,7 @@ type secretsFile struct {
 		} `yaml:"pages"`
 		SSL struct {
 			LetsEncrypt struct {
-				DNSCredentials string `yaml:"dns_credentials"`
+				DNSCredentials map[string]string `yaml:"dns_credentials"`
 			} `yaml:"letsencrypt"`
 		} `yaml:"ssl"`
 		Contact map[string]struct {
@@ -1344,6 +1587,10 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 	generatedToken := false
 	changed := false
 	var err error
+	if len(cfg.Server.SSL.LetsEncrypt.DNSCredentials) > 0 {
+		setYAMLPathOverride(document, []string{"server", "ssl", "letsencrypt", "dns_credentials"}, cfg.Server.SSL.LetsEncrypt.DNSCredentials)
+		changed = true
+	}
 	token := strings.TrimSpace(fmt.Sprint(getYAMLPathValue(document, []string{"server", "token"})))
 	if token == "" || token == "<nil>" {
 		token, err = randomOperatorToken()
@@ -1378,11 +1625,6 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 	changed = changed || webhookSecretsChanged
 	if webhookSecretsChanged {
 		generated = append(generated, differenceStrings(generatedWebhookSecretNames(document), webhooksBefore)...)
-	}
-	if changed && (!malformed || lastGood == nil) {
-		if err := writeMergedSecrets(path, document); err != nil {
-			return fmt.Errorf("write generated secrets: %w", err)
-		}
 	}
 	secrets := secretsFile{}
 	fallback := make(map[string]interface{})
@@ -1440,9 +1682,49 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 		setYAMLPathOverride(document, []string{"server", "security", "encryption_key"}, secrets.Server.Security.EncryptionKey)
 		setYAMLPathOverride(document, []string{"server", "security", "encryption_key_version"}, 1)
 	}
+	credentials, err := encryptDNSCredentials(secrets.Server.SSL.LetsEncrypt.DNSCredentials, key)
+	if err != nil {
+		return fmt.Errorf("encrypt Let's Encrypt DNS credentials: %w", err)
+	}
+	if !equalStringMap(credentials, secrets.Server.SSL.LetsEncrypt.DNSCredentials) {
+		changed = true
+	}
+	if len(credentials) > 0 {
+		setYAMLPathOverride(document, []string{"server", "ssl", "letsencrypt", "dns_credentials"}, credentials)
+	} else {
+		removeYAMLPath(document, []string{"server", "ssl", "letsencrypt", "dns_credentials"})
+	}
+	decryptedCredentials, err := decryptDNSCredentials(credentials, key)
+	if err != nil {
+		return fmt.Errorf("decrypt Let's Encrypt DNS credentials: %w", err)
+	}
+	backupPassword := ""
+	if strings.TrimSpace(secrets.Server.Backup.EncryptionPassword) != "" {
+		backupPassword, err = EncryptSecretValue(secrets.Server.Backup.EncryptionPassword, key)
+		if err != nil {
+			return fmt.Errorf("encrypt backup encryption password: %w", err)
+		}
+		if backupPassword != secrets.Server.Backup.EncryptionPassword {
+			changed = true
+		}
+		setYAMLPathOverride(document, []string{"server", "backup", "encryption_password"}, backupPassword)
+		backupPassword, err = DecryptSecretValue(backupPassword, key)
+		if err != nil {
+			return fmt.Errorf("decrypt backup encryption password: %w", err)
+		}
+	} else {
+		removeYAMLPath(document, []string{"server", "backup", "encryption_password"})
+	}
+	secretsWritten := false
 	if changed && (!malformed || lastGood == nil) {
 		if err := writeMergedSecrets(path, document); err != nil {
 			return fmt.Errorf("write normalized secrets: %w", err)
+		}
+		secretsWritten = true
+	}
+	if (len(credentials) > 0 || backupPassword != "") && !malformed && (secretsWritten || !changed) {
+		if err := removeDNSCredentialInputs(path); err != nil {
+			return fmt.Errorf("remove plaintext DNS credentials from configuration: %w", err)
 		}
 	}
 	generatedSecretsMu.Lock()
@@ -1460,7 +1742,8 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 			cfg.Server.Security.EncryptionKeyVersion = 1
 		}
 		cfg.Server.Pages.Contact.CaptchaSecretKey = secrets.Server.Pages.Contact.CaptchaSecretKey
-		cfg.Server.SSL.LetsEncrypt.DNSCredentials = secrets.Server.SSL.LetsEncrypt.DNSCredentials
+		cfg.Server.SSL.LetsEncrypt.DNSCredentials = decryptedCredentials
+		cfg.Server.Backup.EncryptionPassword = backupPassword
 		cfg.Data.CVE.APIKey = secrets.Data.CVE.APIKey
 		for role, values := range secrets.Server.Contact {
 			if recipient, ok := contactRecipient(&cfg.Server.Contact, role); ok {
@@ -1482,6 +1765,172 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 		}
 		return nil
 	}
+}
+
+// EncryptSecretValue stores one configuration secret as enc:v1: plus the
+// base64 encoding of its AES-256-GCM nonce and ciphertext.
+func EncryptSecretValue(value string, key []byte) (string, error) {
+	if strings.HasPrefix(value, "enc:v1:") {
+		if _, err := DecryptSecretValue(value, key); err != nil {
+			return "", err
+		}
+		return value, nil
+	}
+	if value == "" {
+		return "", nil
+	}
+	if len(key) != 32 {
+		return "", errors.New("configuration encryption key must contain 32 bytes")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", fmt.Errorf("initialize configuration secret encryption: %w", err)
+	}
+	sealed, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("initialize configuration secret encryption: %w", err)
+	}
+	nonce := make([]byte, sealed.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate configuration secret nonce: %w", err)
+	}
+	ciphertext := sealed.Seal(nonce, nonce, []byte(value), nil)
+	return "enc:v1:" + base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+// DecryptSecretValue returns a secret in memory. Legacy plaintext values are
+// accepted for migration and are encrypted when the configuration is saved.
+func DecryptSecretValue(value string, key []byte) (string, error) {
+	if !strings.HasPrefix(value, "enc:v1:") {
+		return value, nil
+	}
+	if len(key) != 32 {
+		return "", errors.New("configuration encryption key must contain 32 bytes")
+	}
+	encoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(value, "enc:v1:"))
+	if err != nil {
+		return "", errors.New("configuration secret has invalid encrypted encoding")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", fmt.Errorf("initialize configuration secret decryption: %w", err)
+	}
+	opened, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("initialize configuration secret decryption: %w", err)
+	}
+	if len(encoded) < opened.NonceSize()+opened.Overhead() {
+		return "", errors.New("configuration secret is truncated")
+	}
+	nonce, ciphertext := encoded[:opened.NonceSize()], encoded[opened.NonceSize():]
+	plaintext, err := opened.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", errors.New("configuration secret authentication failed")
+	}
+	return string(plaintext), nil
+}
+
+func encryptDNSCredentials(credentials map[string]string, key []byte) (map[string]string, error) {
+	if len(credentials) == 0 {
+		return nil, nil
+	}
+	result := make(map[string]string, len(credentials))
+	for name, value := range credentials {
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("DNS credential environment variable name is empty")
+		}
+		secured, err := EncryptSecretValue(value, key)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt DNS credential %s: %w", name, err)
+		}
+		result[name] = secured
+	}
+	return result, nil
+}
+
+func decryptDNSCredentials(credentials map[string]string, key []byte) (map[string]string, error) {
+	if len(credentials) == 0 {
+		return nil, nil
+	}
+	result := make(map[string]string, len(credentials))
+	for name, value := range credentials {
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("DNS credential environment variable name is empty")
+		}
+		plaintext, err := DecryptSecretValue(value, key)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt DNS credential %s: %w", name, err)
+		}
+		result[name] = plaintext
+	}
+	return result, nil
+}
+
+func equalStringMap(left, right map[string]string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for key, value := range left {
+		if right[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneDNSCredentials(credentials map[string]string) map[string]string {
+	if len(credentials) == 0 {
+		return nil
+	}
+	clone := make(map[string]string, len(credentials))
+	for name, value := range credentials {
+		clone[name] = value
+	}
+	return clone
+}
+
+func removeDNSCredentialInputs(secretsPath string) error {
+	directory := filepath.Dir(secretsPath)
+	mainConfig := filepath.Join(directory, "server.yml")
+	if configPath != "" && filepath.Dir(configPath) == directory {
+		mainConfig = configPath
+	}
+	files := []string{mainConfig, mainConfig + ".bak", filepath.Join(directory, "server.yml.bak")}
+	dropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yml"))
+	if err != nil {
+		return err
+	}
+	files = append(files, dropins...)
+	legacyDropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yaml"))
+	if err != nil {
+		return err
+	}
+	files = append(files, legacyDropins...)
+	for _, filename := range files {
+		info, err := os.Lstat(filename)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		document, err := readYAMLMapIfExists(filename)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", filepath.Base(filename), err)
+		}
+		_, dnsExists := removeYAMLPath(document, []string{"server", "ssl", "letsencrypt", "dns_credentials"})
+		_, backupExists := removeYAMLPath(document, []string{"server", "backup", "encryption_password"})
+		if !dnsExists && !backupExists {
+			continue
+		}
+		if err := writeMergedSecrets(filename, document); err != nil {
+			return fmt.Errorf("rewrite %s without plaintext DNS credentials: %w", filepath.Base(filename), err)
+		}
+	}
+	return nil
 }
 
 func ensureWebhookSecrets(document map[string]interface{}) (bool, error) {
@@ -1723,6 +2172,16 @@ func Get() *Config {
 		current = DefaultConfig()
 	}
 	return current
+}
+
+// SecretsFilePath returns the secrets.yml sibling for the active config file.
+func SecretsFilePath() string {
+	mu.Lock()
+	defer mu.Unlock()
+	if configPath != "" {
+		return filepath.Join(filepath.Dir(configPath), "secrets.yml")
+	}
+	return filepath.Join(paths.GetDirectories().Config, "secrets.yml")
 }
 
 // Save saves the current configuration to file
@@ -2060,8 +2519,18 @@ server:
     additional: %s
     client_ip_header: "%s"
   ssl:
+    enabled: %t
     cert: "%s"
     key: "%s"
+    min_version: "%s"
+    letsencrypt:
+      enabled: %t
+      email: "%s"
+      challenge: "%s"
+      staging: %t
+      dns_provider: "%s"
+      dns_credentials:
+%s
   backup:
     encryption:
       enabled: %t
@@ -2075,8 +2544,7 @@ server:
     max_archive_size: "%s"
     max_expanded_size: "%s"
     max_files: %d
-    max_file_size: "%s"
-    max_ratio: %d
+    max_path_length: %d
   compliance:
     gdpr: %t
     ccpa: %t
@@ -2160,8 +2628,16 @@ cli:
 		cfg.Server.Tokens.IdlePurgeDays,
 		formatStringSlice(cfg.Server.TrustedProxies.Additional),
 		cfg.Server.TrustedProxies.ClientIPHeader,
+		cfg.Server.SSL.Enabled,
 		cfg.Server.SSL.Cert,
 		cfg.Server.SSL.Key,
+		cfg.Server.SSL.MinVersion,
+		cfg.Server.SSL.LetsEncrypt.Enabled,
+		cfg.Server.SSL.LetsEncrypt.Email,
+		cfg.Server.SSL.LetsEncrypt.Challenge,
+		cfg.Server.SSL.LetsEncrypt.Staging,
+		cfg.Server.SSL.LetsEncrypt.DNSProvider,
+		maskedDNSCredentialsYAML(cfg.Server.SSL.LetsEncrypt.DNSCredentials),
 		cfg.Server.Backup.Encryption.Enabled,
 		cfg.Server.Backup.Retention.MaxBackups,
 		cfg.Server.Backup.Retention.KeepWeekly,
@@ -2171,8 +2647,7 @@ cli:
 		cfg.Server.Restore.MaxArchiveSize,
 		cfg.Server.Restore.MaxExpandedSize,
 		cfg.Server.Restore.MaxFiles,
-		cfg.Server.Restore.MaxFileSize,
-		cfg.Server.Restore.MaxRatio,
+		cfg.Server.Restore.MaxPathLength,
 		cfg.Server.Compliance.GDPR,
 		cfg.Server.Compliance.CCPA,
 		cfg.Server.Compliance.HIPAA,
@@ -2284,6 +2759,26 @@ func indentYAML(value string, spaces int) string {
 		}
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func maskedDNSCredentialsYAML(credentials map[string]string) string {
+	if len(credentials) == 0 {
+		return "        {}"
+	}
+	keys := make([]string, 0, len(credentials))
+	for name := range credentials {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	lines := make([]string, 0, len(keys))
+	for _, name := range keys {
+		encodedName, err := yaml.Marshal(name)
+		if err != nil {
+			return "        {}"
+		}
+		lines = append(lines, "        "+strings.TrimSpace(string(encodedName))+": \"********\"")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatStringSlice(s []string) string {

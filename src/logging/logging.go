@@ -64,6 +64,64 @@ type Logger struct {
 	closeOnce   sync.Once
 }
 
+var auditMirrorState struct {
+	sync.Mutex
+	write   func(AuditRecord) error
+	pending []AuditRecord
+	buffer  bool
+}
+
+// BufferAuditUntilMirror queues audit events during server startup.
+func BufferAuditUntilMirror() {
+	auditMirrorState.Lock()
+	auditMirrorState.buffer = true
+	auditMirrorState.Unlock()
+}
+
+// SetAuditMirror installs the best-effort queryable mirror for audit events.
+// Events written before database initialization are flushed when the mirror is set.
+func SetAuditMirror(write func(AuditRecord) error) error {
+	auditMirrorState.Lock()
+	defer auditMirrorState.Unlock()
+	if write == nil {
+		auditMirrorState.write = nil
+		auditMirrorState.pending = nil
+		auditMirrorState.buffer = false
+		return nil
+	}
+	auditMirrorState.write = write
+	auditMirrorState.buffer = false
+	for _, record := range auditMirrorState.pending {
+		if err := write(record); err != nil {
+			return err
+		}
+	}
+	auditMirrorState.pending = nil
+	return nil
+}
+
+// AuditMirrorConfigured reports whether Logger.Audit has a database mirror.
+func AuditMirrorConfigured() bool {
+	auditMirrorState.Lock()
+	defer auditMirrorState.Unlock()
+	return auditMirrorState.write != nil
+}
+
+func mirrorAudit(record AuditRecord) error {
+	auditMirrorState.Lock()
+	defer auditMirrorState.Unlock()
+	if record.Event == "audit.mirror_failed" {
+		return nil
+	}
+	if auditMirrorState.write == nil && auditMirrorState.buffer {
+		auditMirrorState.pending = append(auditMirrorState.pending, record)
+	}
+	if auditMirrorState.write == nil {
+		return nil
+	}
+	return auditMirrorState.write(record)
+}
+
 type Event struct {
 	Time    time.Time
 	Level   string

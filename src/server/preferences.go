@@ -24,10 +24,19 @@ const csrfCookieName = "csrf_token"
 
 type csrfSecretContextKey struct{}
 
-func withCSRFCookieSecret(next http.Handler, secret []byte) http.Handler {
+func withCSRFCookieSecret(next http.Handler, secret []byte, stores ...interface {
+	Secret(context.Context, string) ([]byte, error)
+}) http.Handler {
 	key := append([]byte(nil), secret...)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), csrfSecretContextKey{}, key)))
+		requestKey := key
+		if len(stores) > 0 && stores[0] != nil {
+			if current, err := stores[0].Secret(r.Context(), "csrf_token_secret"); err == nil && len(current) == 32 {
+				requestKey = current
+				defer clear(current)
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), csrfSecretContextKey{}, requestKey)))
 	})
 }
 

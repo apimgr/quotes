@@ -156,8 +156,7 @@ jobs:
             echo "::error::All third-party actions must be pinned to a 40-char commit SHA"
             exit 1
           fi
-          trivy_image='aquasec/trivy:'
-          bad_images=$(grep -RnE "docker run .* ${trivy_image}" .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
+          bad_images=$(grep -RnE 'aquasec/[t]rivy:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null | grep -vE '@sha256:[0-9a-f]{64}([[:space:]"|]|$)' || true)
           if [ -n "$bad_images" ]; then
             echo "::error::Third-party container images must be pinned by sha256 digest"
             echo "$bad_images"
@@ -172,8 +171,9 @@ jobs:
       - name: Build image
         run: docker build -f docker/Dockerfile -t quotes:ci-scan .
       - name: Scan image (Trivy)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
-        with:
-          image-ref: quotes:ci-scan
-          exit-code: '1'
-          severity: CRITICAL,HIGH
+        run: |
+          docker run --rm \
+            --name "quotes-trivy-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e \
+            image --exit-code 1 --severity CRITICAL,HIGH quotes:ci-scan

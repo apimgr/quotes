@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -92,7 +93,7 @@ func TestLoadSecretsIncludesDatabaseAndCacheCredentials(t *testing.T) {
 func TestLoadSecretsIncludesOptionalSecretAreas(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.yml")
 	encryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
-	content := "server:\n  token: operator-token\n  security:\n    encryption_key: " + encryptionKey + "\n    encryption_key_version: 1\n  pages:\n    contact:\n      captcha_secret_key: captcha-secret\n  ssl:\n    letsencrypt:\n      dns_credentials: provider-secret\n  contact:\n    abuse:\n      webhooks:\n        slack: https://hooks.example.test/private\n        slack_secret: webhook-secret\ndata:\n  cve:\n    api_key: cve-secret\n"
+	content := "server:\n  token: operator-token\n  security:\n    encryption_key: " + encryptionKey + "\n    encryption_key_version: 1\n  backup:\n    encryption_password: backup-encryption-password\n  pages:\n    contact:\n      captcha_secret_key: captcha-secret\n  ssl:\n    letsencrypt:\n      dns_credentials:\n        CF_DNS_API_TOKEN: provider-secret\n  contact:\n    abuse:\n      webhooks:\n        slack: https://hooks.example.test/private\n        slack_secret: webhook-secret\ndata:\n  cve:\n    api_key: cve-secret\n"
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -100,11 +101,92 @@ func TestLoadSecretsIncludesOptionalSecretAreas(t *testing.T) {
 	if err := loadSecrets(cfg, path); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.Security.EncryptionKeyVersion != 1 || cfg.Server.Pages.Contact.CaptchaSecretKey != "captcha-secret" || cfg.Server.SSL.LetsEncrypt.DNSCredentials != "provider-secret" || cfg.Data.CVE.APIKey != "cve-secret" {
+	if cfg.Server.Security.EncryptionKeyVersion != 1 || cfg.Server.Pages.Contact.CaptchaSecretKey != "captcha-secret" || cfg.Server.SSL.LetsEncrypt.DNSCredentials["CF_DNS_API_TOKEN"] != "provider-secret" || cfg.Data.CVE.APIKey != "cve-secret" || cfg.Server.Backup.EncryptionPassword != "backup-encryption-password" {
 		t.Fatalf("optional secrets were not loaded: security=%#v pages=%#v ssl=%#v data=%#v", cfg.Server.Security, cfg.Server.Pages, cfg.Server.SSL, cfg.Data)
+	}
+	saved, err := readYAMLMapIfExists(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedCredential := getYAMLPathValue(saved, []string{"server", "ssl", "letsencrypt", "dns_credentials", "CF_DNS_API_TOKEN"})
+	if encrypted, ok := encodedCredential.(string); !ok || !strings.HasPrefix(encrypted, "enc:v1:") || strings.Contains(encrypted, "provider-secret") {
+		t.Fatalf("DNS credential was not stored encrypted: %v", encodedCredential)
+	}
+	encodedBackupPassword := getYAMLPathValue(saved, []string{"server", "backup", "encryption_password"})
+	if encrypted, ok := encodedBackupPassword.(string); !ok || !strings.HasPrefix(encrypted, "enc:v1:") || strings.Contains(encrypted, "backup-encryption-password") {
+		t.Fatalf("backup password was not stored encrypted: %v", encodedBackupPassword)
 	}
 	if got := cfg.Server.Contact.Abuse.Webhooks["slack_secret"]; got != "webhook-secret" {
 		t.Fatalf("webhook secret = %q", got)
+	}
+}
+
+func TestLoadMigratesDNSCredentialsIntoEncryptedSecrets(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	contents := "server:\n  ssl:\n    enabled: true\n    letsencrypt:\n      enabled: true\n      dns_provider: cloudflare\n      dns_credentials:\n        CF_DNS_API_TOKEN: dns-input-secret\n"
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Server.SSL.LetsEncrypt.DNSCredentials["CF_DNS_API_TOKEN"]; got != "dns-input-secret" {
+		t.Fatalf("decrypted DNS credential = %q", got)
+	}
+	secretsPath := filepath.Join(directory, "secrets.yml")
+	secrets, err := readYAMLMapIfExists(secretsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := getYAMLPathValue(secrets, []string{"server", "ssl", "letsencrypt", "dns_credentials", "CF_DNS_API_TOKEN"}).(string)
+	if !ok || !strings.HasPrefix(stored, "enc:v1:") || strings.Contains(stored, "dns-input-secret") {
+		t.Fatalf("DNS credential in secrets.yml was not encrypted: %v", stored)
+	}
+	key, err := base64.StdEncoding.DecodeString(cfg.Server.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted, err := DecryptSecretValue(stored, key)
+	if err != nil || decrypted != "dns-input-secret" {
+		t.Fatalf("decrypt persisted DNS credential = %q, %v", decrypted, err)
+	}
+	for _, filename := range []string{path, path + ".bak"} {
+		if data, err := os.ReadFile(filename); err == nil && strings.Contains(string(data), "dns-input-secret") {
+			t.Errorf("plaintext DNS credential remains in %s", filepath.Base(filename))
+		}
+	}
+	dropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, filename := range dropins {
+		data, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "dns-input-secret") {
+			t.Errorf("plaintext DNS credential remains in drop-in %s", filepath.Base(filename))
+		}
+	}
+}
+
+func TestEncryptDecryptSecretValue(t *testing.T) {
+	key := bytes.Repeat([]byte{0x37}, 32)
+	encoded, err := EncryptSecretValue("sensitive-value", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(encoded, "enc:v1:") || strings.Contains(encoded, "sensitive-value") {
+		t.Fatalf("encrypted value = %q", encoded)
+	}
+	decoded, err := DecryptSecretValue(encoded, key)
+	if err != nil || decoded != "sensitive-value" {
+		t.Fatalf("decrypted value = %q, %v", decoded, err)
+	}
+	if _, err := DecryptSecretValue(encoded, bytes.Repeat([]byte{0x38}, 32)); err == nil {
+		t.Fatal("encrypted secret authenticated with the wrong key")
 	}
 }
 
@@ -184,7 +266,7 @@ func TestSaveKeepsSecretsOutOfServerConfig(t *testing.T) {
 	cfg.Server.Database.Token = "database-secret"
 	cfg.Server.Cache.Password = "cache-secret"
 	cfg.Server.Cache.URL = "rediss://user:cache-url-secret@cache.example.test/0"
-	cfg.Server.SSL.LetsEncrypt.DNSCredentials = "dns-secret"
+	cfg.Server.SSL.LetsEncrypt.DNSCredentials = map[string]string{"CF_DNS_API_TOKEN": "dns-secret"}
 	cfg.Server.Pages.Contact.CaptchaSecretKey = "captcha-secret"
 	cfg.Server.Notifications.Email.SMTP.Password = "smtp-secret"
 	cfg.Server.Contact.Abuse.Webhooks = map[string]string{"slack": "https://hooks.example.test/private", "slack_secret": "webhook-secret"}
@@ -508,6 +590,18 @@ func TestDefaultConfigIncludesCSPSettings(t *testing.T) {
 	}
 	if loaded.Web.CSP.Mode != "report-only" || loaded.Web.CSP.ScriptSrcExtra != "https://scripts.example.test" || loaded.Web.CSP.ScriptSrcOverride != "'self'" || loaded.Web.CSP.ReportsSampleRate != 0.5 {
 		t.Fatalf("CSP settings did not deserialize: %#v", loaded.Web.CSP)
+	}
+}
+
+func TestGenerateConfigYAMLMasksDNSCredentials(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Server.SSL.LetsEncrypt.DNSCredentials = map[string]string{"CF_DNS_API_TOKEN": "private-provider-token"}
+	serialized := generateConfigYAML(cfg)
+	if !strings.Contains(serialized, `CF_DNS_API_TOKEN: "********"`) {
+		t.Fatalf("generated configuration does not mask the DNS credential: %s", serialized)
+	}
+	if strings.Contains(serialized, "private-provider-token") {
+		t.Fatal("generated configuration exposed a DNS credential")
 	}
 }
 

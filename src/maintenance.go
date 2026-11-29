@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +26,7 @@ import (
 	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/contact"
 	"github.com/apimgr/quotes/src/database"
+	"github.com/apimgr/quotes/src/logging"
 	notifications "github.com/apimgr/quotes/src/notification"
 	"github.com/apimgr/quotes/src/overlay"
 	"github.com/apimgr/quotes/src/paths"
@@ -42,6 +47,45 @@ func runMaintenance(args []string, explicitConfig string, assumeYes ...bool) err
 	}
 	switch args[0] {
 	case "backup":
+		if len(args) >= 2 && args[1] == "test" {
+			if len(args) > 3 {
+				return serverCLIError("maintenance_usage_backup", map[string]string{"binary": filepath.Base(os.Args[0])}, nil)
+			}
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			limits, err := service.ParseBackupLimits(cfg.Server.Restore)
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			filename := ""
+			if len(args) == 3 {
+				filename = args[2]
+			}
+			targets, err := service.BackupTestTargets(filename)
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			if len(targets) == 0 {
+				return maintenanceFailure(fmt.Errorf("no backup archives are available to test"))
+			}
+			for _, target := range targets {
+				backupPassword := os.Getenv("QUOTES_BACKUP_PASSWORD")
+				if strings.HasSuffix(strings.ToLower(target), ".enc") && backupPassword == "" {
+					backupPassword, err = readBackupPassword()
+					if err != nil {
+						return maintenanceFailure(err)
+					}
+				}
+				if _, err := service.TestBackup(target, backupPassword, limits); err != nil {
+					fmt.Fprintf(os.Stderr, "Backup test failed: %s: %v\n", filepath.Base(target), err)
+					return maintenanceFailure(err)
+				}
+				fmt.Printf("Backup test passed: %s\n", filepath.Base(target))
+			}
+			return nil
+		}
 		filename := ""
 		includeSSL, includeData := false, false
 		for _, argument := range args[1:] {
@@ -73,8 +117,20 @@ func runMaintenance(args []string, explicitConfig string, assumeYes ...bool) err
 		fmt.Println(serverCLIText("cli.server.maintenance.backup_created", map[string]string{"path": created}))
 		return nil
 	case "restore":
-		if len(args) != 2 {
+		if len(args) > 2 {
 			return serverCLIError("maintenance_usage_restore", map[string]string{"binary": filepath.Base(os.Args[0])}, nil)
+		}
+		filename := ""
+		if len(args) == 2 {
+			filename = args[1]
+		} else {
+			filename, err := service.DefaultRestoreBackup()
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			if filename == "" {
+				return maintenanceFailure(fmt.Errorf("no full backup is available to restore"))
+			}
 		}
 		cfg, err := config.Load(configPath)
 		if err != nil {
@@ -88,13 +144,13 @@ func runMaintenance(args []string, explicitConfig string, assumeYes ...bool) err
 			return maintenanceFailure(err)
 		}
 		backupPassword := ""
-		if strings.HasSuffix(strings.ToLower(args[1]), ".enc") {
+		if strings.HasSuffix(strings.ToLower(filename), ".enc") {
 			backupPassword, err = readBackupPassword()
 			if err != nil {
 				return maintenanceFailure(err)
 			}
 		}
-		manifest, err := service.VerifyBackupWithPasswordAndLimits(args[1], backupPassword, limits)
+		manifest, err := service.VerifyBackupWithPasswordAndLimits(filename, backupPassword, limits)
 		if err != nil {
 			return serverCLIError("maintenance_verify_backup", nil, err)
 		}
@@ -112,7 +168,7 @@ func runMaintenance(args []string, explicitConfig string, assumeYes ...bool) err
 			}
 			return serverCLIError("maintenance_stop_service", nil, nil)
 		}
-		return service.RestoreBackupAuthorizedWithPasswordAndLimits(args[1], true, backupPassword, limits)
+		return service.RestoreBackupAuthorizedWithPasswordAndLimits(filename, true, backupPassword, limits)
 	case "mode":
 		if len(args) != 2 {
 			return maintenanceExitError{code: 2, err: serverCLIError("maintenance_usage_mode", map[string]string{"binary": filepath.Base(os.Args[0])}, nil)}
@@ -160,6 +216,8 @@ func runMaintenance(args []string, explicitConfig string, assumeYes ...bool) err
 		return runEmailMaintenance(args[1:], configPath, dirs.Database)
 	case "pgp":
 		return runPGPMaintenance(args[1:], configPath, dirs.Database)
+	case "secret":
+		return runSecretMaintenance(args[1:], configPath, dirs)
 	case "tor":
 		confirmed := len(assumeYes) > 0 && assumeYes[0]
 		return runTorMaintenance(args[1:], configPath, dirs, confirmed)
@@ -457,14 +515,311 @@ func runPGPMaintenance(args []string, configPath, databaseDir string) error {
 		if err != nil {
 			return maintenanceFailure(err)
 		}
+		if err := storePGPMetadata(context.Background(), store, metadata, "", false); err != nil {
+			_ = manager.Delete()
+			return maintenanceFailure(err)
+		}
 		if err := config.SetPublishPGPKey(configPath, true); err != nil {
 			return serverCLIError("maintenance_keypair_publish_enable", nil, err)
 		}
+		if len(config.Get().Web.Security.Keyservers) > 0 {
+			results, publishErr := manager.PublishToKeyservers(context.Background(), config.Get().Web.Security.Keyservers)
+			if err := recordPGPKeyserverStatuses(context.Background(), store, results); err != nil {
+				return maintenanceFailure(err)
+			}
+			for _, result := range results {
+				if result.Error != "" {
+					fmt.Fprintf(os.Stderr, "PGP publication pending for %s; retry scheduled\n", result.Host)
+				}
+			}
+			if publishErr != nil {
+				return maintenanceFailure(publishErr)
+			}
+		}
 		fmt.Println(serverCLIText("cli.server.maintenance.security_key_generated", map[string]string{"fingerprint": metadata.Fingerprint}))
 		return nil
+	case "rotate":
+		if len(args) != 1 {
+			return serverCLIError("maintenance_usage_pgp", nil, nil)
+		}
+		if err := authorizeMaintenance(config.Get().Server.Token, databaseDir, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+			return maintenanceFailure(err)
+		}
+		fmt.Fprint(os.Stderr, "Type ROTATE PGP KEY to continue: ")
+		confirmation, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+		if readErr != nil || strings.TrimSpace(confirmation) != "ROTATE PGP KEY" {
+			return serverCLIError("maintenance_pgp_rotation_cancelled", nil, nil)
+		}
+		name := strings.TrimSpace(config.Get().Server.Branding.Title)
+		if name == "" {
+			name = "Quotes"
+		}
+		address := strings.TrimSpace(config.Get().Server.Contact.Security.Email)
+		if address == "" {
+			return serverCLIError("maintenance_security_email_required", nil, nil)
+		}
+		releaseKeyLock, lockErr := contact.LockSecurityReportKeyRotation(filepath.Join(paths.GetDirectories().Config, "security", "report-rotation.lock"))
+		if lockErr != nil {
+			return maintenanceFailure(lockErr)
+		}
+		defer releaseKeyLock()
+		now := time.Now().UTC()
+		metadata, err := manager.PrepareRotation(name+" Security", address, now)
+		if err != nil {
+			return maintenanceFailure(err)
+		}
+		rotationCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		type rotatedReport struct {
+			id   string
+			body []byte
+		}
+		reader, err := store.Read(rotationCtx)
+		if err != nil {
+			_ = manager.AbortRotation()
+			return maintenanceFailure(err)
+		}
+		rows, err := reader.QueryContext(rotationCtx, store.MapObjectNames(`SELECT tracking_id,body_enc FROM security_reports WHERE lower(body_alg)='pgp'`))
+		if err != nil {
+			_ = manager.AbortRotation()
+			return maintenanceFailure(err)
+		}
+		var reports []rotatedReport
+		defer func() {
+			for index := range reports {
+				clear(reports[index].body)
+			}
+		}()
+		for rows.Next() {
+			var report rotatedReport
+			if err := rows.Scan(&report.id, &report.body); err != nil {
+				_ = rows.Close()
+				_ = manager.AbortRotation()
+				return maintenanceFailure(err)
+			}
+			reports = append(reports, report)
+		}
+		rowsErr, closeErr := rows.Err(), rows.Close()
+		if rowsErr != nil || closeErr != nil {
+			_ = manager.AbortRotation()
+			return maintenanceFailure(errors.Join(rowsErr, closeErr))
+		}
+		for index := range reports {
+			plain, decryptErr := manager.DecryptReport(reports[index].body)
+			if decryptErr != nil {
+				_ = manager.AbortRotation()
+				return maintenanceFailure(fmt.Errorf("decrypt retained security report %s: %w", reports[index].id, decryptErr))
+			}
+			encrypted, encryptErr := manager.EncryptStagedReport(plain, now)
+			clear(plain)
+			if encryptErr != nil {
+				_ = manager.AbortRotation()
+				return maintenanceFailure(fmt.Errorf("encrypt retained security report %s: %w", reports[index].id, encryptErr))
+			}
+			clear(reports[index].body)
+			reports[index].body = encrypted
+		}
+		err = store.WriteLong(rotationCtx, func(tx *sql.Tx) error {
+			for _, report := range reports {
+				if _, err := tx.ExecContext(rotationCtx, store.MapObjectNames(`UPDATE security_reports SET body_enc=?,updated_at=CURRENT_TIMESTAMP WHERE tracking_id=? AND lower(body_alg)='pgp'`), report.body, report.id); err != nil {
+					return err
+				}
+			}
+			values := map[string]string{
+				"pgp.fingerprint":     metadata.Fingerprint,
+				"pgp.created_at":      metadata.CreatedAt.UTC().Format(time.RFC3339Nano),
+				"pgp.expires_at":      metadata.ExpiresAt.UTC().Format(time.RFC3339Nano),
+				"pgp.last_rotated_at": now.Format(time.RFC3339Nano),
+				"pgp.revoked":         "false",
+			}
+			for key, value := range values {
+				if _, err := tx.ExecContext(rotationCtx, store.MapObjectNames(`INSERT INTO security_pgp_metadata(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), key, value, now.Format(time.RFC3339Nano)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			committedFingerprint, readErr := readPGPFingerprint(context.Background(), store)
+			if readErr != nil {
+				return maintenanceFailure(errors.Join(err, readErr))
+			}
+			if strings.EqualFold(committedFingerprint, metadata.Fingerprint) {
+				err = nil
+			} else {
+				for index := range reports {
+					clear(reports[index].body)
+				}
+				if abortErr := manager.AbortRotation(); abortErr != nil {
+					return maintenanceFailure(errors.Join(err, abortErr))
+				}
+				return maintenanceFailure(err)
+			}
+		}
+		for index := range reports {
+			clear(reports[index].body)
+		}
+		if err := manager.PromoteRotation(); err != nil {
+			return maintenanceFailure(fmt.Errorf("PGP rotation committed and requires startup recovery: %w", err))
+		}
+		if len(config.Get().Web.Security.Keyservers) > 0 {
+			results, publishErr := manager.PublishToKeyservers(context.Background(), config.Get().Web.Security.Keyservers)
+			if err := recordPGPKeyserverStatuses(context.Background(), store, results); err != nil {
+				return maintenanceFailure(err)
+			}
+			for _, result := range results {
+				if result.Error != "" {
+					fmt.Fprintf(os.Stderr, "PGP publication pending for %s; retry scheduled\n", result.Host)
+				}
+			}
+			if publishErr != nil {
+				return maintenanceFailure(publishErr)
+			}
+		}
+		fmt.Printf("Rotated PGP key %s\n", metadata.Fingerprint)
+		return nil
+	case "import":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return serverCLIError("maintenance_usage_pgp", nil, nil)
+		}
+		if err := authorizeMaintenance(config.Get().Server.Token, databaseDir, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+			return maintenanceFailure(err)
+		}
+		fmt.Fprint(os.Stderr, "Type IMPORT PGP PRIVATE KEY to continue: ")
+		confirmation, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+		if readErr != nil || strings.TrimSpace(confirmation) != "IMPORT PGP PRIVATE KEY" {
+			return serverCLIError("maintenance_pgp_import_cancelled", nil, nil)
+		}
+		info, err := os.Lstat(args[1])
+		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 1<<20 {
+			return serverCLIError("maintenance_operation_failed", nil, errors.New("PGP import must be a regular file no larger than 1 MiB"))
+		}
+		file, err := os.Open(args[1])
+		if err != nil {
+			return maintenanceFailure(err)
+		}
+		armoredPrivate, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil || len(armoredPrivate) < 1 || len(armoredPrivate) > 1<<20 {
+			clear(armoredPrivate)
+			return serverCLIError("maintenance_operation_failed", nil, errors.New("PGP import must be a regular file no larger than 1 MiB"))
+		}
+		defer clear(armoredPrivate)
+		name := strings.TrimSpace(config.Get().Server.Branding.Title)
+		if name == "" {
+			name = "Quotes"
+		}
+		address := strings.TrimSpace(config.Get().Server.Contact.Security.Email)
+		if address == "" {
+			return serverCLIError("maintenance_security_email_required", nil, nil)
+		}
+		metadata, importErr := manager.ImportPrivate(armoredPrivate, name, address, false, time.Now())
+		if errors.Is(importErr, securitypgp.ErrIdentityMismatch) {
+			fmt.Fprint(os.Stderr, "The imported key identity differs from this project. Type IMPORT PGP KEY WITH IDENTITY MISMATCH to override: ")
+			override, overrideErr := bufio.NewReader(os.Stdin).ReadString('\n')
+			if overrideErr != nil || strings.TrimSpace(override) != "IMPORT PGP KEY WITH IDENTITY MISMATCH" {
+				return serverCLIError("maintenance_pgp_import_cancelled", nil, nil)
+			}
+			metadata, importErr = manager.ImportPrivate(armoredPrivate, name, address, true, time.Now())
+		}
+		if importErr != nil {
+			return maintenanceFailure(importErr)
+		}
+		if err := storePGPMetadata(context.Background(), store, metadata, "", false); err != nil {
+			_ = manager.Delete()
+			return maintenanceFailure(err)
+		}
+		operator, err := user.Current()
+		if err != nil {
+			_ = manager.Delete()
+			return serverCLIError("maintenance_identify_user", nil, err)
+		}
+		details, _ := json.Marshal(map[string]string{"operator": operator.Username, "source": filepath.Base(args[1]), "fingerprint": metadata.Fingerprint})
+		if err := store.Write(context.Background(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(context.Background(), store.MapObjectNames(`INSERT INTO audit_log(level,category,action,actor_ip,target_type,target_id,details,success) VALUES('warning','security','security.private_key_imported','local','pgp',?,?,1)`), metadata.Fingerprint, string(details))
+			return err
+		}); err != nil {
+			_ = manager.Delete()
+			return maintenanceFailure(err)
+		}
+		fmt.Printf("Imported PGP key %s\n", metadata.Fingerprint)
+		return nil
+	case "publish", "retry":
+		if len(args) != 1 {
+			return serverCLIError("maintenance_usage_pgp", nil, nil)
+		}
+		var results []securitypgp.PublishResult
+		if args[0] == "publish" {
+			results, err = manager.PublishToKeyservers(context.Background(), config.Get().Web.Security.Keyservers)
+		} else {
+			results, err = manager.RetryKeyservers(context.Background(), config.Get().Web.Security.Keyservers)
+		}
+		if err != nil {
+			return maintenanceFailure(err)
+		}
+		if err := recordPGPKeyserverStatuses(context.Background(), store, results); err != nil {
+			return maintenanceFailure(err)
+		}
+		for _, result := range results {
+			fmt.Printf("%s: %s\n", result.Host, result.Status)
+		}
+		return nil
 	case "export":
-		if len(args) < 2 || args[1] != "public" || len(args) > 3 {
+		if len(args) < 2 || (args[1] != "public" && args[1] != "private") || len(args) > 3 {
 			return serverCLIError("maintenance_usage_pgp_export", nil, nil)
+		}
+		if args[1] == "private" {
+			if len(args) != 3 || strings.TrimSpace(args[2]) == "" {
+				return serverCLIError("maintenance_usage_pgp_export", nil, nil)
+			}
+			if err := authorizeMaintenance(config.Get().Server.Token, databaseDir, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+				return maintenanceFailure(err)
+			}
+			fmt.Fprint(os.Stderr, "Reason for exporting the PGP private key: ")
+			reason, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+			if readErr != nil || strings.TrimSpace(reason) == "" {
+				return serverCLIError("maintenance_pgp_export_cancelled", nil, nil)
+			}
+			fmt.Fprint(os.Stderr, "Type EXPORT PGP PRIVATE KEY to continue: ")
+			confirmation, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+			if readErr != nil || strings.TrimSpace(confirmation) != "EXPORT PGP PRIVATE KEY" {
+				return serverCLIError("maintenance_pgp_export_cancelled", nil, nil)
+			}
+			operator, err := user.Current()
+			if err != nil {
+				return serverCLIError("maintenance_identify_user", nil, err)
+			}
+			privateKey, metadata, err := manager.ExportPrivate()
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			defer clear(privateKey)
+			file, err := os.OpenFile(args[2], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return maintenanceFailure(err)
+			}
+			if err := file.Chmod(0600); err != nil {
+				_ = file.Close()
+				_ = os.Remove(args[2])
+				return maintenanceFailure(err)
+			}
+			if _, err := file.Write(privateKey); err != nil {
+				_ = file.Close()
+				_ = os.Remove(args[2])
+				return maintenanceFailure(err)
+			}
+			if err := file.Close(); err != nil {
+				_ = os.Remove(args[2])
+				return maintenanceFailure(err)
+			}
+			if err := recordPrivateKeyExport(context.Background(), store, operator.Username, strings.TrimSpace(reason), metadata.Fingerprint); err != nil {
+				_ = os.Remove(args[2])
+				return maintenanceFailure(err)
+			}
+			fmt.Fprintln(os.Stderr, serverCLIText("cli.server.maintenance.pgp_exported", map[string]string{"fingerprint": metadata.Fingerprint, "path": args[2]}))
+			return nil
 		}
 		key, metadata, err := manager.PublicKey()
 		if err != nil {
@@ -494,16 +849,160 @@ func runPGPMaintenance(args []string, configPath, databaseDir string) error {
 		}
 		fmt.Fprintln(os.Stderr, serverCLIText("cli.server.maintenance.pgp_delete_confirmation", nil))
 		answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil || strings.TrimSpace(answer) != "DELETE" {
+		if err != nil || strings.TrimSpace(answer) != "DELETE PGP KEY" {
 			return serverCLIError("maintenance_pgp_delete_cancelled", nil, nil)
+		}
+		if err := authorizeMaintenance(config.Get().Server.Token, databaseDir, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+			return maintenanceFailure(err)
+		}
+		_, metadata, metadataErr := manager.PublicKey()
+		if metadataErr != nil && !errors.Is(metadataErr, securitypgp.ErrNoKey) {
+			return maintenanceFailure(metadataErr)
 		}
 		if err := manager.Delete(); err != nil {
 			return maintenanceFailure(err)
+		}
+		if metadataErr == nil {
+			if err := storePGPMetadata(context.Background(), store, metadata, "", true); err != nil {
+				return maintenanceFailure(err)
+			}
+			operator, userErr := user.Current()
+			if userErr != nil {
+				return serverCLIError("maintenance_identify_user", nil, userErr)
+			}
+			details, _ := json.Marshal(map[string]string{"operator": operator.Username, "fingerprint": metadata.Fingerprint})
+			if err := store.Write(context.Background(), func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(context.Background(), store.MapObjectNames(`INSERT INTO audit_log(level,category,action,actor_ip,target_type,target_id,details,success) VALUES('warning','security','security.pgp_key_deleted','local','pgp',?,?,1)`), metadata.Fingerprint, string(details))
+				return err
+			}); err != nil {
+				return maintenanceFailure(err)
+			}
 		}
 		return config.SetPublishPGPKey(configPath, false)
 	default:
 		return serverCLIError("maintenance_unknown_pgp_action", map[string]string{"action": args[0]}, nil)
 	}
+}
+
+func recordPrivateKeyExport(ctx context.Context, store *database.Store, operator, reason, fingerprint string) error {
+	if store == nil || strings.TrimSpace(operator) == "" || strings.TrimSpace(reason) == "" || strings.TrimSpace(fingerprint) == "" {
+		return errors.New("private-key export audit details are incomplete")
+	}
+	details, err := json.Marshal(map[string]string{"operator": operator, "reason": reason, "fingerprint": fingerprint})
+	if err != nil {
+		return err
+	}
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		var recent int
+		query := store.MapObjectNames(`SELECT COUNT(*) FROM audit_log WHERE category='security' AND action='security.private_key_exported' AND target_type='operator' AND target_id=? AND timestamp>?`)
+		if err := tx.QueryRowContext(ctx, query, operator, time.Now().UTC().Add(-time.Hour).Unix()).Scan(&recent); err != nil {
+			return err
+		}
+		if recent > 0 {
+			return errors.New("PGP private-key export is limited to one per hour per operator")
+		}
+		insert := store.MapObjectNames(`INSERT INTO audit_log(level,category,action,actor_ip,target_type,target_id,details,success) VALUES('warning','security','security.private_key_exported','local','operator',?,?,1)`)
+		_, err := tx.ExecContext(ctx, insert, operator, string(details))
+		return err
+	})
+}
+
+func recoverPGPRotation(ctx context.Context, store *database.Store, manager *securitypgp.Manager) error {
+	if store == nil || manager == nil {
+		return errors.New("PGP rotation recovery dependencies are unavailable")
+	}
+	fingerprint, err := readPGPFingerprint(ctx, store)
+	if err != nil {
+		return err
+	}
+	return manager.RecoverRotation(fingerprint)
+}
+
+func readPGPFingerprint(ctx context.Context, store *database.Store) (string, error) {
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return "", err
+	}
+	var fingerprint string
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM security_pgp_metadata WHERE key='pgp.fingerprint'`)).Scan(&fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return fingerprint, err
+}
+
+func storePGPMetadata(ctx context.Context, store *database.Store, metadata securitypgp.Metadata, lastRotated string, revoked bool) error {
+	if store == nil || strings.TrimSpace(metadata.Fingerprint) == "" {
+		return errors.New("PGP metadata is incomplete")
+	}
+	values := map[string]string{
+		"pgp.fingerprint":     metadata.Fingerprint,
+		"pgp.created_at":      metadata.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"pgp.expires_at":      metadata.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		"pgp.last_rotated_at": lastRotated,
+		"pgp.revoked":         strconv.FormatBool(revoked),
+	}
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		for key, value := range values {
+			if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO security_pgp_metadata(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), key, value, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type pgpKeyserverStatus struct {
+	Status      string    `json:"status"`
+	Attempts    int       `json:"attempts"`
+	NextAttempt time.Time `json:"next_attempt,omitempty"`
+	PublishedAt time.Time `json:"published_at,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+func recordPGPKeyserverStatuses(ctx context.Context, store *database.Store, results []securitypgp.PublishResult) error {
+	if store == nil || len(results) == 0 {
+		return nil
+	}
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	var encoded string
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM security_pgp_metadata WHERE key='pgp.keyservers_published'`)).Scan(&encoded)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	statuses := make(map[string]map[string]pgpKeyserverStatus)
+	if encoded != "" {
+		if err := json.Unmarshal([]byte(encoded), &statuses); err != nil {
+			return errors.New("stored PGP keyserver status is invalid")
+		}
+	}
+	now := time.Now().UTC()
+	for _, result := range results {
+		if strings.TrimSpace(result.Fingerprint) == "" || strings.TrimSpace(result.Host) == "" {
+			continue
+		}
+		if statuses[result.Fingerprint] == nil {
+			statuses[result.Fingerprint] = make(map[string]pgpKeyserverStatus)
+		}
+		entry := statuses[result.Fingerprint][result.Host]
+		entry.Status, entry.Attempts, entry.NextAttempt, entry.UpdatedAt = result.Status, result.Attempts, result.NextAttempt, now
+		if result.Status == "published" && entry.PublishedAt.IsZero() {
+			entry.PublishedAt = now
+		}
+		statuses[result.Fingerprint][result.Host] = entry
+	}
+	data, err := json.Marshal(statuses)
+	if err != nil {
+		return err
+	}
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO security_pgp_metadata(key,value,updated_at) VALUES('pgp.keyservers_published',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`), string(data), now.Format(time.RFC3339Nano))
+		return err
+	})
 }
 
 type maintenanceExitError struct {
@@ -948,6 +1447,9 @@ func complianceEnabled(compliance config.ComplianceConfig) bool {
 }
 
 func readBackupPassword() (string, error) {
+	if value := os.Getenv("QUOTES_BACKUP_PASSWORD"); value != "" {
+		return value, nil
+	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return "", serverCLIError("maintenance_backup_password_terminal_required", nil, nil)
 	}
@@ -1026,6 +1528,649 @@ func runUpdateMaintenance(args []string, configPath string) error {
 		}
 	}
 	fmt.Println(serverCLIText("cli.server.maintenance.update_installed", map[string]string{"version": release.TagName}))
+	return nil
+}
+
+func runSecretMaintenance(args []string, configPath string, dirs paths.Directories) error {
+	if len(args) != 2 || args[0] != "rotate" || (args[1] != "installation_secret" && args[1] != "encryption_key") {
+		return maintenanceExitError{code: 2, err: fmt.Errorf("usage: %s --maintenance secret rotate <installation_secret|encryption_key>", filepath.Base(os.Args[0]))}
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return maintenanceFailure(err)
+	}
+	if err := authorizeMaintenance(cfg.Server.Token, dirs.Database, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+		return maintenanceFailure(err)
+	}
+	fmt.Fprint(os.Stderr, "Type ROTATE SECRET to continue: ")
+	confirmation, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+	if readErr != nil || strings.TrimSpace(confirmation) != "ROTATE SECRET" {
+		return errors.New("secret rotation cancelled")
+	}
+	if err := authorizeMaintenance(cfg.Server.Token, dirs.Database, false, "cli.server.maintenance.operator_token_prompt"); err != nil {
+		return maintenanceFailure(err)
+	}
+	store, err := database.OpenConfigured(cfg.Server.Database.Driver, cfg.Server.Database.URL, cfg.Server.Database.Token, database.Pool{})
+	if err != nil {
+		return serverCLIError("maintenance_open_database", nil, err)
+	}
+	defer func() { closeWithLog("maintenance database", store.Close) }()
+	if err := rejectUnretiredSecretRotation(context.Background(), store, args[1]); err != nil {
+		return maintenanceFailure(err)
+	}
+	if args[1] == "installation_secret" {
+		err = rotateInstallationSecret(context.Background(), store, dirs, cfg)
+	} else {
+		err = rotateEncryptionKey(context.Background(), store, dirs, cfg)
+	}
+	if err != nil {
+		return maintenanceFailure(err)
+	}
+	event := "security.installation_secret_rotated"
+	if args[1] == "encryption_key" {
+		event = "security.encryption_key_rotated"
+	}
+	return recordSecretAudit(context.Background(), store, dirs, event, "warn", logging.Actor{Type: "operator"}, map[string]any{"name": args[1]}, "success")
+}
+
+func rejectUnretiredSecretRotation(ctx context.Context, store *database.Store, name string) error {
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	var count int
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT COUNT(*) FROM app_secrets WHERE name IN (?,?)`), name+"_previous", name+"_previous_until").Scan(&count)
+	if err != nil {
+		return err
+	}
+	if count != 0 {
+		return fmt.Errorf("%s still has an unretired previous value; wait for grace cleanup before rotating again", name)
+	}
+	return nil
+}
+
+func rotateInstallationSecret(ctx context.Context, store *database.Store, dirs paths.Directories, cfg *config.Config) error {
+	current, err := store.Secret(ctx, "installation_secret")
+	if err != nil {
+		return err
+	}
+	defer clear(current)
+	next := make([]byte, 32)
+	if _, err := rand.Read(next); err != nil {
+		return err
+	}
+	defer clear(next)
+	release, err := contact.LockSecurityReportKeyRotation(filepath.Join(dirs.Config, "security", "report-rotation.lock"))
+	if err != nil {
+		return err
+	}
+	defer release()
+	manager, err := securitypgp.New(filepath.Join(dirs.Config, "security"), current)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+	hasPrivateKey := true
+	if _, _, err := manager.PublicKey(); errors.Is(err, securitypgp.ErrNoKey) {
+		hasPrivateKey = false
+	} else if err != nil {
+		return err
+	}
+	if hasPrivateKey {
+		if err := manager.StagePrivateKeyReencryption(next); err != nil {
+			return err
+		}
+	}
+	now := time.Now().UTC()
+	previous := base64.StdEncoding.EncodeToString(current)
+	active := base64.StdEncoding.EncodeToString(next)
+	until := now.Add(7 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if err := store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES('installation_secret_previous',?,?)`), previous, now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES('installation_secret_previous_until',?,?)`), until, now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`UPDATE app_secrets SET value=?,updated_at=? WHERE name='installation_secret'`), active, now.Format(time.RFC3339Nano))
+		return err
+	}); err != nil {
+		return err
+	}
+	if hasPrivateKey {
+		if err := manager.PromotePrivateKeyReencryption(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rotateEncryptionKey(ctx context.Context, store *database.Store, dirs paths.Directories, cfg *config.Config) error {
+	release, err := contact.LockSecurityReportKeyRotation(filepath.Join(dirs.Config, "security", "report-rotation.lock"))
+	if err != nil {
+		return err
+	}
+	defer release()
+	current, err := base64.StdEncoding.DecodeString(cfg.Server.Security.EncryptionKey)
+	if err != nil || len(current) != 32 {
+		return errors.New("current encryption key is invalid")
+	}
+	defer clear(current)
+	next := make([]byte, 32)
+	if _, err := rand.Read(next); err != nil {
+		return err
+	}
+	defer clear(next)
+	secretsPath := filepath.Join(dirs.Config, "secrets.yml")
+	if err := config.StageEncryptionKeyRotation(secretsPath, current, next); err != nil {
+		return fmt.Errorf("stage encryption key rotation: %w", err)
+	}
+	wrappedPrevious, err := config.EncryptSecretValue(base64.StdEncoding.EncodeToString(current), next)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	until := now.Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if err := store.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES('encryption_key_previous',?,?)`), wrappedPrevious, now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES('encryption_key_previous_until',?,?)`), until, now.Format(time.RFC3339Nano))
+		return err
+	}); err != nil {
+		return fmt.Errorf("record previous encryption key: %w", err)
+	}
+	if err := config.InstallStagedEncryptionKey(secretsPath); err != nil {
+		return fmt.Errorf("install staged encryption key: %w", err)
+	}
+	if err := reencryptDatabaseValues(ctx, store, current, next); err != nil {
+		return fmt.Errorf("reencrypt stored values for key rotation: %w", err)
+	}
+	return nil
+}
+
+// RecoverSecretRotations completes staged key changes before the server starts
+// serving requests. The caller invokes it immediately after opening the DB.
+func RecoverSecretRotations(ctx context.Context, store *database.Store, configPath, securityDir string) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	secretsPath := filepath.Join(filepath.Dir(configPath), "secrets.yml")
+	stagedPath := secretsPath + ".new"
+	_, stageErr := os.Lstat(stagedPath)
+	if stageErr == nil {
+		activeKey, activeErr := config.ReadEncryptionKey(secretsPath)
+		if activeErr != nil {
+			return activeErr
+		}
+		defer clear(activeKey)
+		nextKey, err := config.ReadEncryptionKey(stagedPath)
+		if err != nil {
+			return err
+		}
+		defer clear(nextKey)
+		wrapped, until, readErr := readSecretRow(ctx, store, "encryption_key_previous")
+		if readErr != nil {
+			return readErr
+		}
+		if wrapped == "" {
+			wrapped, err = config.EncryptSecretValue(base64.StdEncoding.EncodeToString(activeKey), nextKey)
+			if err != nil {
+				return err
+			}
+			until = time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+			if err := persistPreviousSecret(ctx, store, "encryption_key", wrapped, until); err != nil {
+				return err
+			}
+		} else if old, decryptErr := config.DecryptSecretValue(wrapped, nextKey); decryptErr != nil {
+			wrapped, err = config.EncryptSecretValue(base64.StdEncoding.EncodeToString(activeKey), nextKey)
+			if err != nil {
+				return err
+			}
+			if until == "" {
+				until = time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+			}
+			if err := persistPreviousSecret(ctx, store, "encryption_key", wrapped, until); err != nil {
+				return err
+			}
+		} else {
+			previousKey, decodeErr := base64.StdEncoding.DecodeString(old)
+			if decodeErr != nil || len(previousKey) != 32 {
+				return errors.New("staged encryption rotation has an invalid previous key")
+			}
+			clear(previousKey)
+			if until == "" {
+				until = time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+				if err := persistPreviousSecret(ctx, store, "encryption_key", wrapped, until); err != nil {
+					return err
+				}
+			}
+		}
+		if err := config.InstallStagedEncryptionKey(secretsPath); err != nil {
+			return err
+		}
+		if err := reencryptDatabaseValues(ctx, store, activeKey, nextKey); err != nil {
+			return err
+		}
+		return recoverPGPInstallationRotation(ctx, store, securityDir)
+	}
+	if stageErr != nil && !errors.Is(stageErr, os.ErrNotExist) {
+		return stageErr
+	}
+	currentKey, err := config.ReadEncryptionKey(secretsPath)
+	if err != nil {
+		return err
+	}
+	defer clear(currentKey)
+	wrapped, until, err := readSecretRow(ctx, store, "encryption_key_previous")
+	if err != nil {
+		return err
+	}
+	if wrapped != "" {
+		previousText, decryptErr := config.DecryptSecretValue(wrapped, currentKey)
+		if decryptErr != nil {
+			if err := store.Write(ctx, func(tx *sql.Tx) error {
+				_, e := tx.ExecContext(ctx, store.MapObjectNames(`DELETE FROM app_secrets WHERE name IN ('encryption_key_previous','encryption_key_previous_until')`))
+				return e
+			}); err != nil {
+				return err
+			}
+		} else {
+			previousKey, decodeErr := base64.StdEncoding.DecodeString(previousText)
+			if decodeErr != nil || len(previousKey) != 32 {
+				return errors.New("previous encryption key is invalid")
+			}
+			if err := reencryptDatabaseValues(ctx, store, previousKey, currentKey); err != nil {
+				clear(previousKey)
+				return err
+			}
+			clear(previousKey)
+			if until == "" {
+				if err := persistPreviousSecret(ctx, store, "encryption_key", wrapped, time.Now().UTC().Add(30*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return recoverPGPInstallationRotation(ctx, store, securityDir)
+}
+
+func recoverPGPInstallationRotation(ctx context.Context, store *database.Store, securityDir string) error {
+	installationSecret, err := store.Secret(ctx, "installation_secret")
+	if err != nil {
+		return err
+	}
+	manager, err := securitypgp.New(securityDir, installationSecret)
+	clear(installationSecret)
+	if err != nil {
+		return err
+	}
+	defer manager.Close()
+	return manager.RecoverPrivateKeyReencryption()
+}
+
+func readSecretRow(ctx context.Context, store *database.Store, name string) (string, string, error) {
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	var value string
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM app_secrets WHERE name=?`), name).Scan(&value)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", nil
+		}
+		return "", "", err
+	}
+	var until string
+	err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM app_secrets WHERE name=?`), name+"_until").Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return value, until, err
+}
+
+func persistPreviousSecret(ctx context.Context, store *database.Store, name, value, until string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		for rowName, rowValue := range map[string]string{name + "_previous": value, name + "_previous_until": until} {
+			result, err := tx.ExecContext(ctx, store.MapObjectNames(`UPDATE app_secrets SET value=?,updated_at=? WHERE name=?`), rowValue, now, rowName)
+			if err != nil {
+				return err
+			}
+			count, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?)`), rowName, rowValue, now); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func reencryptDatabaseValues(ctx context.Context, store *database.Store, current, next []byte) error {
+	reader, err := store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	type encryptedRow struct {
+		table, idColumn, id, column string
+		value                       []byte
+	}
+	var rows []encryptedRow
+	queries := []struct{ table, idColumn, column, query string }{
+		{"api_tokens", store.TokenIDColumn(), "token_enc", `SELECT ` + store.TokenIDColumn() + `,token_enc FROM api_tokens WHERE token_enc<>''`},
+		{"security_reports", "tracking_id", "body_enc", `SELECT tracking_id,body_enc FROM security_reports WHERE lower(body_alg)='aes-256-gcm' AND body_enc<>''`},
+		{"security_reports", "tracking_id", "contact_enc", `SELECT tracking_id,contact_enc FROM security_reports WHERE contact_enc IS NOT NULL AND length(contact_enc)>0`},
+	}
+	for _, item := range queries {
+		result, queryErr := reader.QueryContext(ctx, store.MapObjectNames(item.query))
+		if queryErr != nil {
+			return fmt.Errorf("query encrypted %s values: %w", item.table, queryErr)
+		}
+		for result.Next() {
+			var id string
+			var encrypted []byte
+			if scanErr := result.Scan(&id, &encrypted); scanErr != nil {
+				_ = result.Close()
+				return scanErr
+			}
+			rows = append(rows, encryptedRow{table: item.table, idColumn: item.idColumn, id: id, column: item.column, value: encrypted})
+		}
+		if rowsErr := result.Err(); rowsErr != nil {
+			_ = result.Close()
+			return rowsErr
+		}
+		_ = result.Close()
+	}
+	for start := 0; start < len(rows); start += 200 {
+		end := start + 200
+		if end > len(rows) {
+			end = len(rows)
+		}
+		batch := rows[start:end]
+		var failedRow *encryptedRow
+		if err := store.WriteLong(ctx, func(tx *sql.Tx) error {
+			for _, row := range batch {
+				if plaintext, currentErr := decryptStoredValue(string(row.value), row.table, row.column, next); currentErr == nil {
+					clear(plaintext)
+					continue
+				}
+				ciphertext, err := decryptStoredValue(string(row.value), row.table, row.column, current)
+				if err != nil {
+					failed := row
+					failedRow = &failed
+					return fmt.Errorf("decrypt %s.%s row %s: %w", row.table, row.column, row.id, err)
+				}
+				rotated, err := encryptStoredValue(ciphertext, row.table, row.column, next)
+				clear(ciphertext)
+				if err != nil {
+					return err
+				}
+				statement := fmt.Sprintf("UPDATE %s SET %s=? WHERE %s=? AND %s=?", store.DatabaseObjectName(row.table), row.column, row.idColumn, row.column)
+				observed := interface{}(row.value)
+				stored := interface{}(rotated)
+				if row.table == "api_tokens" {
+					observed = string(row.value)
+					stored = string(rotated)
+				}
+				if _, err := tx.ExecContext(ctx, statement, stored, row.id, observed); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			if failedRow != nil {
+				return errors.Join(err, recordSecretDecryptFailure(ctx, store, failedRow.table, failedRow.id))
+			}
+			return fmt.Errorf("reencrypt encrypted %s values: %w", batch[0].table, err)
+		}
+	}
+	return nil
+}
+
+func decryptStoredValue(value, table, column string, key []byte) ([]byte, error) {
+	if table == "api_tokens" {
+		decoded, err := base64.RawURLEncoding.DecodeString(value)
+		if err != nil {
+			return nil, err
+		}
+		return openAESValue(decoded, key)
+	}
+	return openAESValue([]byte(value), key)
+}
+
+func encryptStoredValue(value []byte, table, column string, key []byte) ([]byte, error) {
+	sealed, err := sealAESValue(value, key)
+	if err != nil {
+		return nil, err
+	}
+	if table == "api_tokens" {
+		return []byte(base64.RawURLEncoding.EncodeToString(sealed)), nil
+	}
+	return sealed, nil
+}
+
+func openAESValue(value, key []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(value) < aead.NonceSize()+aead.Overhead() {
+		return nil, errors.New("ciphertext is truncated")
+	}
+	return aead.Open(nil, value[:aead.NonceSize()], value[aead.NonceSize():], nil)
+}
+
+func sealAESValue(value, key []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return aead.Seal(nonce, nonce, value, nil), nil
+}
+
+func recordSecretDecryptFailure(ctx context.Context, store *database.Store, table, rowID string) error {
+	dirs := paths.GetDirectories()
+	return recordSecretAudit(ctx, store, dirs, "security.decrypt_failed", "error", logging.Actor{Type: "system"}, map[string]any{"table": table, "row_id": rowID}, "failure")
+}
+
+// RetireExpiredSecretRotations removes grace keys after their required window.
+// The daily cleanup scheduler calls this independently of backup retention.
+func RetireExpiredSecretRotations(ctx context.Context, store *database.Store, now time.Time) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return store.Write(ctx, func(tx *sql.Tx) error {
+		for _, name := range []string{"installation_secret", "encryption_key", "cookie_signing_key"} {
+			var until string
+			err := tx.QueryRowContext(ctx, store.MapObjectNames(`SELECT value FROM app_secrets WHERE name=?`), name+"_previous_until").Scan(&until)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			deadline, err := time.Parse(time.RFC3339Nano, until)
+			if err != nil {
+				return fmt.Errorf("parse %s grace deadline: %w", name, err)
+			}
+			if !now.UTC().Before(deadline) {
+				if _, err := tx.ExecContext(ctx, store.MapObjectNames(`DELETE FROM app_secrets WHERE name IN (?,?)`), name+"_previous", name+"_previous_until"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// RotateAutomaticSecrets applies the scheduled app_secrets rotation policy.
+// It runs at startup and from the daily cleanup task.
+func RotateAutomaticSecrets(ctx context.Context, store *database.Store, operatorTokenRegenerated bool, now time.Time) error {
+	return rotateAutomaticSecrets(ctx, store, operatorTokenRegenerated, now, paths.GetDirectories())
+}
+
+func rotateAutomaticSecrets(ctx context.Context, store *database.Store, operatorTokenRegenerated bool, now time.Time, dirs paths.Directories) error {
+	if store == nil {
+		return errors.New("database is unavailable")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if err := RetireExpiredSecretRotations(ctx, store, now); err != nil {
+		return err
+	}
+	if err := rotateStoredSecretIfDue(ctx, store, "cookie_signing_key", 90*24*time.Hour, true, false, now, dirs); err != nil {
+		return err
+	}
+	csrfDue := operatorTokenRegenerated
+	if !csrfDue {
+		reader, err := store.Read(ctx)
+		if err != nil {
+			return err
+		}
+		var updated string
+		err = reader.QueryRowContext(ctx, store.MapObjectNames(`SELECT updated_at FROM app_secrets WHERE name='csrf_token_secret'`)).Scan(&updated)
+		if err != nil {
+			return err
+		}
+		last, err := database.ParseLegacyTimestamp(updated)
+		if err != nil {
+			return err
+		}
+		csrfDue = !now.Before(last.Add(180 * 24 * time.Hour))
+	}
+	if csrfDue {
+		if err := rotateStoredSecret(ctx, store, "csrf_token_secret", now, dirs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rotateStoredSecretIfDue(ctx context.Context, store *database.Store, name string, interval time.Duration, grace, force bool, now time.Time, dirs paths.Directories) error {
+	next := make([]byte, 32)
+	if _, err := rand.Read(next); err != nil {
+		return err
+	}
+	defer clear(next)
+	rotated := false
+	if err := store.Write(ctx, func(tx *sql.Tx) error {
+		var value, updated string
+		if err := tx.QueryRowContext(ctx, store.MapObjectNames(`SELECT value,updated_at FROM app_secrets WHERE name=?`), name).Scan(&value, &updated); err != nil {
+			return err
+		}
+		last, err := database.ParseLegacyTimestamp(updated)
+		if err != nil {
+			return err
+		}
+		if !force && now.Before(last.Add(interval)) {
+			return nil
+		}
+		if grace {
+			var previousCount int
+			if err := tx.QueryRowContext(ctx, store.MapObjectNames(`SELECT COUNT(*) FROM app_secrets WHERE name IN (?,?)`), name+"_previous", name+"_previous_until").Scan(&previousCount); err != nil {
+				return err
+			}
+			if previousCount != 0 {
+				return nil
+			}
+		}
+		secret, err := base64.StdEncoding.DecodeString(value)
+		if err != nil || len(secret) != 32 {
+			clear(secret)
+			return fmt.Errorf("%s is invalid", name)
+		}
+		defer clear(secret)
+		result, err := tx.ExecContext(ctx, store.MapObjectNames(`UPDATE app_secrets SET value=?,updated_at=? WHERE name=? AND value=? AND updated_at=?`), base64.StdEncoding.EncodeToString(next), now.Format(time.RFC3339Nano), name, value, updated)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return nil
+		}
+		if grace {
+			if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?)`), name+"_previous", value, now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?)`), name+"_previous_until", now.Add(7*24*time.Hour).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+		}
+		rotated = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !rotated {
+		return nil
+	}
+	return recordSecretAudit(ctx, store, dirs, "security."+name+"_rotated", "info", logging.Actor{Type: "system"}, map[string]any{"name": name}, "success")
+}
+
+func rotateStoredSecret(ctx context.Context, store *database.Store, name string, now time.Time, dirs paths.Directories) error {
+	if err := rotateStoredSecretIfDue(ctx, store, name, 0, false, true, now, dirs); err != nil {
+		return err
+	}
+	return nil
+}
+
+func recordSecretAudit(ctx context.Context, store *database.Store, dirs paths.Directories, event, severity string, actor logging.Actor, details map[string]any, result string) error {
+	if details == nil {
+		details = make(map[string]any)
+	}
+	id := logging.NewAuditID()
+	details["audit_id"] = id
+	enabled := true
+	logger, err := logging.Open(logging.Config{Directory: dirs.Logs, Logs: map[string]logging.KindConfig{logging.KindAudit: {Enabled: &enabled, Format: "json"}}})
+	if err != nil {
+		return err
+	}
+	defer func() { closeWithLog("automatic secret audit logger", logger.Close) }()
+	if err := logger.Audit(logging.AuditRecord{ID: id, Event: event, Category: "security", Severity: severity, Actor: actor, Details: details, Result: result}); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(details)
+	if err != nil {
+		return nil
+	}
+	if store != nil && !logging.AuditMirrorConfigured() {
+		targetID := fmt.Sprint(details["name"])
+		if targetID == "<nil>" {
+			targetID = fmt.Sprint(details["row_id"])
+		}
+		err = store.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, store.MapObjectNames(`INSERT INTO audit_log(level,category,action,actor_ip,target_type,target_id,details,success) VALUES(?,?,?,?,?,?,?,?)`), severity, "security", event, "local", "secret", targetID, string(encoded), result == "success")
+			return err
+		})
+		if err != nil {
+			_ = logger.Audit(logging.AuditRecord{Event: "audit.mirror_failed", Category: "security", Severity: "warn", Actor: logging.Actor{Type: "system"}, Details: map[string]any{"audit_id": id, "table": "audit_log"}, Result: "failure"})
+		}
+	}
 	return nil
 }
 

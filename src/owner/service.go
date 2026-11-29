@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -18,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/database"
 )
 
@@ -106,6 +108,57 @@ func NewWithPolicy(store *database.Store, encryptionKey []byte, policy Policy) (
 }
 
 func (s *Service) CookieMaxAge() time.Duration { return s.policy.CookieMaxAge }
+
+// SignTokenView names the single token card permitted to reveal on the next page load.
+func (s *Service) SignTokenView(ctx context.Context, id string) (string, error) {
+	key, err := s.store.Secret(ctx, "cookie_signing_key")
+	if err != nil {
+		return "", err
+	}
+	defer clear(key)
+	return id + "." + signWithKey(key, "token-view-v1\x00"+id), nil
+}
+
+// VerifyTokenView accepts the active signing key or its seven-day grace key.
+func (s *Service) VerifyTokenView(ctx context.Context, value string) (string, bool) {
+	parts := strings.Split(value, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	current, err := s.store.Secret(ctx, "cookie_signing_key")
+	if err != nil {
+		return "", false
+	}
+	defer clear(current)
+	message := "token-view-v1\x00" + parts[0]
+	if constantHexEqual(parts[1], signWithKey(current, message)) {
+		return parts[0], true
+	}
+	previous, until, err := s.store.PreviousSecret(ctx, "cookie_signing_key")
+	if err != nil || len(previous) != 32 {
+		return "", false
+	}
+	defer clear(previous)
+	if time.Now().UTC().Before(until) && constantHexEqual(parts[1], signWithKey(previous, message)) {
+		return parts[0], true
+	}
+	return "", false
+}
+
+func signWithKey(key []byte, text string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(text))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func constantHexEqual(left, right string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	leftBytes, leftErr := hex.DecodeString(left)
+	rightBytes, rightErr := hex.DecodeString(right)
+	return leftErr == nil && rightErr == nil && subtle.ConstantTimeCompare(leftBytes, rightBytes) == 1
+}
 
 type CookieMigrationWindow struct {
 	StartedAt time.Time `json:"started_at"`
@@ -451,7 +504,23 @@ func (s *Service) TokenForDisplay(ctx context.Context, owner Credential, id stri
 	if err := readDB.QueryRowContext(ctx, s.store.MapObjectNames(`SELECT token_enc FROM api_tokens WHERE `)+s.store.TokenIDColumn()+`=? AND owner_id=? AND revoked_at IS NULL`, id, owner.OwnerID).Scan(&encrypted); err != nil {
 		return "", errors.New("token not found")
 	}
-	return s.decrypt(encrypted)
+	token, usedPrevious, err := s.decryptWithGrace(encrypted)
+	if err != nil {
+		return "", err
+	}
+	if usedPrevious {
+		rotated, err := s.encrypt(token)
+		if err != nil {
+			return "", err
+		}
+		if err := s.store.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, s.store.MapObjectNames(`UPDATE api_tokens SET token_enc=? WHERE `)+s.store.TokenIDColumn()+`=? AND owner_id=? AND token_enc=?`, rotated, id, owner.OwnerID, encrypted)
+			return err
+		}); err != nil {
+			return "", err
+		}
+	}
+	return token, nil
 }
 
 func (s *Service) Rotate(ctx context.Context, owner Credential, id string) (IssuedToken, error) {
@@ -652,7 +721,9 @@ func newUUIDv7() (string, error) {
 }
 
 func (s *Service) encrypt(value string) (string, error) {
-	block, err := aes.NewCipher(s.encryptionKey)
+	key := s.currentEncryptionKey()
+	defer clear(key)
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}
@@ -668,28 +739,59 @@ func (s *Service) encrypt(value string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
-func (s *Service) decrypt(value string) (string, error) {
+func (s *Service) decryptWithGrace(value string) (string, bool, error) {
+	currentKey, previousKey, previousUntil := s.rotationEncryptionKeys()
+	defer clear(currentKey)
+	defer clear(previousKey)
 	sealed, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
-		return "", errors.New("stored token could not be decrypted")
+		return "", false, errors.New("stored token could not be decrypted")
 	}
-	block, err := aes.NewCipher(s.encryptionKey)
-	if err != nil {
-		return "", err
+	open := func(key []byte) ([]byte, error) {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		aead, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, err
+		}
+		if len(sealed) < aead.NonceSize()+aead.Overhead() {
+			return nil, errors.New("stored token could not be decrypted")
+		}
+		return aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], nil)
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
+	plain, err := open(currentKey)
+	if err == nil {
+		return string(plain), false, nil
 	}
-	if len(sealed) < aead.NonceSize() {
-		return "", errors.New("stored token could not be decrypted")
+	if len(previousKey) == 32 && time.Now().UTC().Before(previousUntil) {
+		plain, previousErr := open(previousKey)
+		if previousErr == nil {
+			return string(plain), true, nil
+		}
 	}
-	nonce, ciphertext := sealed[:aead.NonceSize()], sealed[aead.NonceSize():]
-	plain, err := aead.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", errors.New("stored token could not be decrypted")
+	return "", false, errors.New("stored token could not be decrypted")
+}
+
+func (s *Service) currentEncryptionKey() []byte {
+	if key, err := config.ReadEncryptionKey(config.SecretsFilePath()); err == nil {
+		return key
 	}
-	return string(plain), nil
+	return append([]byte(nil), s.encryptionKey...)
+}
+
+func (s *Service) rotationEncryptionKeys() ([]byte, []byte, time.Time) {
+	current := s.currentEncryptionKey()
+	if wrapped, until, err := s.store.PreviousSecretValue(context.Background(), "encryption_key"); err == nil && wrapped != "" && time.Now().UTC().Before(until) {
+		encoded, err := config.DecryptSecretValue(wrapped, current)
+		if err == nil {
+			if previous, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(previous) == 32 {
+				return current, previous, until
+			}
+		}
+	}
+	return current, nil, time.Time{}
 }
 
 func generateToken() (string, error) {
