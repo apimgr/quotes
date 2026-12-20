@@ -106,6 +106,7 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET | `/api/autodiscover` | None or bearer | Unversioned discovery envelope with server/API versions, public origins, exposed overlay addresses, and integrity-verified CLI release metadata. |
 | GET | `/cli/binaries/{filename}` | None, or bearer when configured | Streams a matching operator-provisioned, SHA-256-verified CLI release binary. |
 | GET | `/api/v1/categories` | None | Category names and counts. |
+| GET | `/api/v1/homepage` | None | Localized homepage data contract with the project title and description. |
 | GET | `/api/v1/quotes` | None | Paginated quotes; optional category, author, page, and limit. |
 | GET | `/api/v1/categories/{category}/quotes` | None | Paginated quotes within a category. |
 | GET | `/api/v1/quotes/random` | None | One random quote, optionally filtered by category. |

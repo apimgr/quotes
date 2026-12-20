@@ -10,6 +10,7 @@ Quote reads are public and read-only. MCP and owner-token management require the
 | GET | `/cli/binaries/quotes-cli-{os}-{arch}[.exe]` | Download an operator-provisioned release binary after checksum verification |
 | GET | `/api/v1` | API name, version, and category counts |
 | GET | `/api/v1/categories` | Category-to-count map |
+| GET | `/api/v1/homepage` | Localized homepage data contract |
 | GET | `/api/v1/quotes` | Paginated list; optional `category`, `author`, `page`, `limit` |
 | GET | `/api/v1/categories/{category}/quotes` | Paginated category list |
 | GET | `/api/v1/quotes/random` | Random quote; optional `category` |
