@@ -143,12 +143,12 @@ Tor support starts automatically when a `tor` executable is installed and
 available to the server process. Native installations therefore need Tor
 installed and discoverable on `PATH` (or its path configured in `server.tor`).
 I2P is off by default on bare-metal and VM installs; enable it with
-`server.i2p.enabled`, `I2P_ENABLED`, or the `--i2p` startup flag. I2P needs a
+`i2p.enabled`, `I2P_ENABLED`, or the `--i2p` startup flag. I2P needs a
 managed `i2pd` provider or an external SAM service, whose default address is
 `127.0.0.1:7656`. The Docker image includes `i2pd` and enables I2P by default.
 
 Both overlays serve HTTP only and use their own listener. Their resolved
 addresses are not published in autodiscovery unless the matching
-`server.tor.expose` or `server.i2p.expose` setting is enabled. See
+`tor.expose` or `i2p.expose` setting is enabled. See
 [integrations](integrations.md#overlay-networks) and
 [configuration](configuration.md) for details.
