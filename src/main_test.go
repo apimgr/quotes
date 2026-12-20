@@ -298,14 +298,14 @@ func TestServerLanguageEnvironmentPrecedence(t *testing.T) {
 func TestConfiguredServerLanguageReadsDropIns(t *testing.T) {
 	root := t.TempDir()
 	configPath := filepath.Join(root, "server.yml")
-	if err := os.WriteFile(configPath, []byte("server:\n  i18n:\n    default_language: es\n"), 0600); err != nil {
+	if err := os.WriteFile(configPath, []byte("i18n:\n  default_language: es\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dropInDirectory := filepath.Join(root, "yaml.d")
+	dropInDirectory := filepath.Join(root, "server.d")
 	if err := os.Mkdir(dropInDirectory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dropInDirectory, "web.yml"), []byte("server:\n  i18n:\n    default_language: fr\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dropInDirectory, "web.yml"), []byte("i18n:\n  default_language: fr\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if got := configuredServerLanguage(configPath, "de"); got != "fr" {

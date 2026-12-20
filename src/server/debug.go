@@ -45,6 +45,7 @@ func registerDebugRoutes(mux *RouteRegistry, operatorToken string, dependencies 
 	debugMux.HandleFunc("GET /pprof/threadcreate", pprof.Handler("threadcreate").ServeHTTP)
 	debugMux.HandleFunc("GET /pprof/profile", pprof.Profile)
 	debugMux.HandleFunc("GET /pprof/symbol", pprof.Symbol)
+	debugMux.HandleFunc("POST /pprof/symbol", pprof.Symbol)
 	debugMux.HandleFunc("GET /pprof/trace", pprof.Trace)
 	debugMux.HandleFunc("GET /pprof/cmdline", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

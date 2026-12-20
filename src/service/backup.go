@@ -998,7 +998,7 @@ func collectBackupFiles(dirs paths.Directories, includeSSL, includeData bool) ([
 		return nil
 	}
 
-	for _, name := range []string{"server.yml", "secrets.yml", "yaml.d", "assets", "template", "security"} {
+	for _, name := range []string{"server.yml", "secrets.yml", "server.d", "assets", "template", "security"} {
 		if err := addFile(filepath.Join(dirs.Config, name), name); err != nil {
 			return nil, fmt.Errorf("collect configuration backup: %w", err)
 		}
@@ -1368,7 +1368,7 @@ func backupSourcePath(archivePath string) (string, error) {
 	var root string
 	subpath := parts[1]
 	switch parts[0] {
-	case "yaml.d", "assets", "template":
+	case "server.d", "yaml.d", "assets", "template":
 		root = dirs.Config
 		subpath = clean
 	case "data":
@@ -1728,7 +1728,7 @@ func backupDestination(archivePath string, dirs paths.Directories) (string, erro
 	}
 	var root string
 	switch parts[0] {
-	case "yaml.d", "assets", "template":
+	case "server.d", "yaml.d", "assets", "template":
 		root = dirs.Config
 	case "data":
 		root = dirs.Data
@@ -1739,7 +1739,7 @@ func backupDestination(archivePath string, dirs paths.Directories) (string, erro
 	default:
 		return "", fmt.Errorf("unsupported backup path %q", archivePath)
 	}
-	if parts[0] == "yaml.d" || parts[0] == "assets" || parts[0] == "template" {
+	if parts[0] == "server.d" || parts[0] == "yaml.d" || parts[0] == "assets" || parts[0] == "template" {
 		parts[1] = clean
 	}
 	resolved := filepath.Join(root, filepath.FromSlash(parts[1]))

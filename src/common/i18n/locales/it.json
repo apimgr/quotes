@@ -43,6 +43,10 @@
     "breadcrumb": "Percorso di navigazione",
     "footer_navigation": "Navigazione del piè di pagina"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "Scopri citazioni e battute originali dalle raccolte di Quotes."
+  },
   "home": {
     "title": "Quotes",
     "lead": "Trova un pensiero, una risata o un po’ di ispirazione.",
@@ -148,6 +152,10 @@
     "active_connections": "Connessioni attive",
     "quotes": "Citazioni",
     "last_checked": "Ultimo controllo",
+    "degraded_reasons_title": "Motivi del servizio degradato",
+    "degraded_reasons": {
+      "config_migration_failed": "Impossibile migrare un valore di configurazione precedente"
+    },
     "check": {
       "database": "Database",
       "cache": "Cache",
@@ -957,6 +965,7 @@
       "get_server_help": "Visualizzare il centro assistenza",
       "get_server_help_mcp": "Visualizzare le istruzioni di connessione MCP",
       "post_server_consent": "Salvare la scelta del visitatore sul consenso ai cookie",
+      "post_server_announcements_dismiss": "Nascondere un avviso della pagina iniziale",
       "post_server_ccpa": "Salvare la scelta del visitatore di rinuncia CCPA",
       "get_server_dpo": "Visualizzare le informazioni di contatto per la protezione dei dati",
       "get_server_security": "Visualizzare le informazioni per la segnalazione di problemi di sicurezza",
@@ -985,6 +994,7 @@
       "get_api_api_version_quotes_txt": "Elencare le citazioni in formato testo semplice",
       "get_api_api_version_quotes_random_txt": "Leggere una citazione casuale in formato testo semplice",
       "get_api_api_version_server_help": "Leggere i contenuti della guida e i link registrati",
+      "get_api_api_version_homepage": "Leggere i contenuti localizzati della pagina iniziale",
       "get_api_api_version_server_about": "Leggere le informazioni sul progetto",
       "get_api_api_version_server_terms": "Leggere i termini di servizio",
       "get_api_api_version_server_privacy": "Leggere l’informativa sulla privacy e le informazioni sul consenso",
@@ -1037,14 +1047,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "Revocare il proprietario principale e i relativi dati",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "Mostrare il token proprietario principale",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "Ruotare il token proprietario principale",
-      "post_server_preferences_tokens_id_reveal": "Mostrare un token proprietario collegato",
-      "post_server_preferences_tokens_id_rotate": "Ruotare un token proprietario collegato",
-      "post_server_preferences_tokens_id_revoke": "Revocare un token proprietario collegato",
-      "post_server_preferences_tokens_id_update": "Aggiornare i metadati del token proprietario collegato",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "Mostrare un token proprietario collegato",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "Ruotare un token proprietario collegato",
-      "patch_api_api_version_server_preferences_tokens_id": "Aggiornare i metadati del token proprietario collegato",
-      "delete_api_api_version_server_preferences_tokens_id": "Revocare un token proprietario collegato",
+      "post_server_preferences_tokens_token_id_reveal": "Mostrare un token proprietario collegato",
+      "post_server_preferences_tokens_token_id_rotate": "Ruotare un token proprietario collegato",
+      "post_server_preferences_tokens_token_id_revoke": "Revocare un token proprietario collegato",
+      "post_server_preferences_tokens_token_id_update": "Aggiornare i metadati del token proprietario collegato",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "Mostrare un token proprietario collegato",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "Ruotare un token proprietario collegato",
+      "patch_api_api_version_server_preferences_tokens_token_id": "Aggiornare i metadati del token proprietario collegato",
+      "delete_api_api_version_server_preferences_tokens_token_id": "Revocare un token proprietario collegato",
       "post_server_preferences_token_create": "Emettere un token proprietario principale dal modulo del browser",
       "post_server_preferences_token_restore": "Ripristinare l’accesso al token proprietario in questo browser",
       "post_server_preferences_token_forget": "Dimenticare l’accesso al token proprietario in questo browser",

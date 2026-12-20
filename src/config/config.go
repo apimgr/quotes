@@ -25,14 +25,21 @@ import (
 
 // Config represents the complete server configuration
 type Config struct {
-	Server      ServerConfig      `yaml:"server"`
-	CLI         CLIConfig         `yaml:"cli"`
-	Data        DataConfig        `yaml:"data"`
-	Web         WebConfig         `yaml:"web"`
-	WebUI       WebUIConfig       `yaml:"web-ui"`
-	WebRobots   WebRobotsConfig   `yaml:"web-robots"`
-	WebSecurity WebSecurityConfig `yaml:"web-security"`
+	ConfigDir   ConfigDirectoryConfig `yaml:"-"`
+	Server      ServerConfig          `yaml:"server"`
+	CLI         CLIConfig             `yaml:"cli"`
+	Data        DataConfig            `yaml:"data"`
+	Web         WebConfig             `yaml:"web"`
+	WebUI       WebUIConfig           `yaml:"web-ui"`
+	WebRobots   WebRobotsConfig       `yaml:"web-robots"`
+	WebSecurity WebSecurityConfig     `yaml:"web-security"`
 }
+
+type ConfigDirectoryConfig struct {
+	Dir string `yaml:"dir"`
+}
+
+const serverConfigHeader = "# Base configuration. Files in server.d/ override it, credentials are in secrets.yml; see docs/configuration.md."
 
 // WebConfig contains settings for generated discovery documents.
 type WebConfig struct {
@@ -222,9 +229,15 @@ type I18NConfig struct {
 
 // DatabaseConfig selects the local SQLite database or remote libSQL service.
 type DatabaseConfig struct {
-	Driver string `yaml:"driver"`
-	URL    string `yaml:"url"`
-	Token  string `yaml:"token"`
+	Driver   string `yaml:"driver"`
+	URL      string `yaml:"url"`
+	Host     string `yaml:"host"`
+	Port     string `yaml:"port"`
+	Name     string `yaml:"name"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	SSLMode  string `yaml:"sslmode"`
+	Token    string `yaml:"token"`
 }
 
 // CacheConfig configures the optional in-process or shared cache.
@@ -642,6 +655,7 @@ type SchedulerConfig struct {
 }
 
 type TorConfig struct {
+	Enabled                   bool   `yaml:"enabled"`
 	Binary                    string `yaml:"binary"`
 	Expose                    bool   `yaml:"expose"`
 	UseNetwork                bool   `yaml:"use_network"`
@@ -1055,13 +1069,11 @@ func Load(path string) (*Config, error) {
 		if err := saveConfig(cfg, path); err != nil {
 			return nil, fmt.Errorf("failed to create default config: %w", err)
 		}
-		loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
-		dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 		if err := migrateAreaConfig(path); err != nil {
-			log.Printf("WARN automatic configuration area migration skipped: %v", err)
-		} else {
-			cfg = reloadConfigLayers(path, cfg)
+			log.Printf("WARN configuration directory migration skipped: %v", err)
 		}
+		loadDropIns(cfg, effectiveDropInDirectory(path))
+		dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 		if len(dnsCredentialInput) > 0 {
 			cfg.Server.SSL.LetsEncrypt.DNSCredentials = dnsCredentialInput
 		}
@@ -1073,6 +1085,7 @@ func Load(path string) (*Config, error) {
 		}()); err != nil {
 			return nil, err
 		}
+		validateBaseURL(cfg)
 		if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
 			return nil, err
 		}
@@ -1118,13 +1131,11 @@ func Load(path string) (*Config, error) {
 			cfg = DefaultConfig()
 		}
 	}
-	loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
-	dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 	if err := migrateAreaConfig(path); err != nil {
-		log.Printf("WARN automatic configuration area migration skipped: %v", err)
-	} else {
-		cfg = reloadConfigLayers(path, cfg)
+		log.Printf("WARN configuration directory migration skipped: %v", err)
 	}
+	loadDropIns(cfg, effectiveDropInDirectory(path))
+	dnsCredentialInput := cloneDNSCredentials(cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 	if len(dnsCredentialInput) > 0 {
 		cfg.Server.SSL.LetsEncrypt.DNSCredentials = dnsCredentialInput
 	}
@@ -1136,6 +1147,7 @@ func Load(path string) (*Config, error) {
 	}()); err != nil {
 		return nil, err
 	}
+	validateBaseURL(cfg)
 	if err := validateRateLimitConfig(cfg.Server.RateLimit); err != nil {
 		return nil, err
 	}
@@ -1153,6 +1165,21 @@ func Load(path string) (*Config, error) {
 
 	current = cfg
 	return cfg, nil
+}
+
+func validateBaseURL(cfg *Config) {
+	value := strings.TrimSpace(cfg.Server.BaseURL)
+	if value == "" || value == "/" {
+		cfg.Server.BaseURL = "/"
+		return
+	}
+	safe, err := paths.SafePath(value)
+	if err != nil || safe == "" {
+		log.Printf("WARN invalid server.baseurl; using /")
+		cfg.Server.BaseURL = "/"
+		return
+	}
+	cfg.Server.BaseURL = "/" + safe
 }
 
 func validateRateLimitConfig(limits RateLimitConfig) error {
@@ -1248,7 +1275,7 @@ func validateServerSecurityConfig(cfg *Config) {
 	}
 	settings.Blocklists.ExtraSources = validSources
 	settings.BlockedIPs = validateIPNetworkList("server.security.blocked_ips", settings.BlockedIPs)
-	settings.Allowlist = validateIPNetworkList("server.security.allowlist", settings.Allowlist)
+	settings.Allowlist = validateIPNetworkList("security.allowlist", settings.Allowlist)
 	if settings.Reports.RetentionDays < 1 {
 		log.Printf("WARN invalid server.security.reports.retention_days; using 365")
 		settings.Reports.RetentionDays = 365
@@ -1352,19 +1379,12 @@ func validBackupRetentionSize(value string) bool {
 	return err == nil && amount >= 0 && amount <= float64(^uint64(0)>>1)
 }
 
-func reloadConfigLayers(path string, fallback *Config) *Config {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		log.Printf("WARN cannot reload migrated configuration %s: %v", path, err)
-		return fallback
+func effectiveDropInDirectory(configPath string) string {
+	newDirectory := filepath.Join(filepath.Dir(configPath), "server.d")
+	if _, err := os.Lstat(newDirectory); err == nil {
+		return newDirectory
 	}
-	cfg := DefaultConfig()
-	if err := decodeConfigYAML(path, data, cfg); err != nil {
-		log.Printf("WARN cannot parse migrated configuration %s: %v", path, err)
-		return fallback
-	}
-	loadDropIns(cfg, filepath.Join(filepath.Dir(path), "yaml.d"))
-	return cfg
+	return filepath.Join(filepath.Dir(configPath), "yaml.d")
 }
 
 func loadDropIns(cfg *Config, directory string) {
@@ -1372,13 +1392,15 @@ func loadDropIns(cfg *Config, directory string) {
 	if os.IsNotExist(err) {
 		return
 	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if err != nil || (!info.IsDir() && info.Mode()&os.ModeSymlink == 0) {
 		log.Printf("WARN configuration drop-in directory is unavailable: %s", directory)
 		return
 	}
-	if err := os.Chmod(directory, 0700); err != nil {
-		log.Printf("WARN cannot secure configuration drop-in directory %s: %v", directory, err)
-		return
+	if info.Mode()&os.ModeSymlink == 0 {
+		if err := os.Chmod(directory, 0700); err != nil {
+			log.Printf("WARN cannot secure configuration drop-in directory %s: %v", directory, err)
+			return
+		}
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -1388,28 +1410,29 @@ func loadDropIns(cfg *Config, directory string) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
 		name := entry.Name()
-		extension := strings.ToLower(filepath.Ext(name))
+		extension := filepath.Ext(name)
 		if strings.HasPrefix(name, ".") || (extension != ".yml" && extension != ".yaml") {
 			continue
 		}
 		path := filepath.Join(directory, name)
+		linkInfo, linkErr := os.Lstat(path)
+		if linkErr != nil {
+			continue
+		}
 		resolved, resolveErr := filepath.EvalSymlinks(path)
 		if resolveErr != nil {
 			log.Printf("WARN cannot resolve configuration drop-in %s: %v", name, resolveErr)
-			continue
-		}
-		relative, relErr := filepath.Rel(directory, resolved)
-		if relErr != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			log.Printf("WARN configuration drop-in escapes yaml.d and was ignored: %s", name)
 			continue
 		}
 		fileInfo, statErr := os.Stat(resolved)
 		if statErr != nil || !fileInfo.Mode().IsRegular() {
 			continue
 		}
-		if err := os.Chmod(resolved, 0600); err != nil {
-			log.Printf("WARN cannot secure configuration drop-in %s: %v", name, err)
-			continue
+		if linkInfo.Mode()&os.ModeSymlink == 0 {
+			if err := os.Chmod(resolved, 0600); err != nil {
+				log.Printf("WARN cannot secure configuration drop-in %s: %v", name, err)
+				continue
+			}
 		}
 		content, readErr := os.ReadFile(resolved)
 		if readErr != nil {
@@ -1455,8 +1478,9 @@ type secretsFile struct {
 			EncryptionPassword string `yaml:"encryption_password"`
 		} `yaml:"backup"`
 		Database struct {
-			Token string `yaml:"token"`
-			URL   string `yaml:"url"`
+			Token    string `yaml:"token"`
+			Password string `yaml:"password"`
+			URL      string `yaml:"url"`
 		} `yaml:"database"`
 		Cache struct {
 			Password string `yaml:"password"`
@@ -1568,6 +1592,7 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 	} else if !os.IsNotExist(readErr) {
 		return fmt.Errorf("read secrets file: %w", readErr)
 	}
+	normalizeSecretsDocument(document)
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("secrets file is not a regular file")
@@ -1583,10 +1608,13 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 	if malformed && lastGood != nil {
 		seedSecretsFromConfig(document, lastGood)
 	}
-	seedSecretsFromConfig(document, cfg)
+	sourceSecretsSeeded := seedSecretsFromConfig(document, cfg)
+	configSecretsSeeded, err := seedSecretsFromConfigFiles(document, configPath)
+	if err != nil {
+		return fmt.Errorf("read secrets from configuration sources: %w", err)
+	}
 	generatedToken := false
-	changed := false
-	var err error
+	changed := sourceSecretsSeeded || configSecretsSeeded
 	if len(cfg.Server.SSL.LetsEncrypt.DNSCredentials) > 0 {
 		setYAMLPathOverride(document, []string{"server", "ssl", "letsencrypt", "dns_credentials"}, cfg.Server.SSL.LetsEncrypt.DNSCredentials)
 		changed = true
@@ -1716,11 +1744,16 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 		removeYAMLPath(document, []string{"server", "backup", "encryption_password"})
 	}
 	secretsWritten := false
-	if changed && (!malformed || lastGood == nil) {
+	if changed && !malformed {
 		if err := writeMergedSecrets(path, document); err != nil {
 			return fmt.Errorf("write normalized secrets: %w", err)
 		}
 		secretsWritten = true
+	}
+	if !malformed && configPath != "" {
+		if err := removeConfigSecretInputs(configPath); err != nil {
+			log.Printf("WARN could not remove migrated secrets from configuration: %v", err)
+		}
 	}
 	if (len(credentials) > 0 || backupPassword != "") && !malformed && (secretsWritten || !changed) {
 		if err := removeDNSCredentialInputs(path); err != nil {
@@ -1753,6 +1786,7 @@ func loadSecretsWithFallback(cfg *Config, path string, lastGood *Config) error {
 		cfg.Server.Metrics.Auth.Tokens = secrets.Server.Metrics.Auth.Tokens
 		cfg.Server.Notifications.Email.SMTP.Password = secrets.Server.Notifications.Email.SMTP.Password
 		cfg.Server.Database.Token = secrets.Server.Database.Token
+		cfg.Server.Database.Password = secrets.Server.Database.Password
 		cfg.Server.Cache.Password = secrets.Server.Cache.Password
 		if secrets.Server.Database.URL != "" {
 			cfg.Server.Database.URL = secrets.Server.Database.URL
@@ -1896,12 +1930,12 @@ func removeDNSCredentialInputs(secretsPath string) error {
 		mainConfig = configPath
 	}
 	files := []string{mainConfig, mainConfig + ".bak", filepath.Join(directory, "server.yml.bak")}
-	dropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yml"))
+	dropins, err := filepath.Glob(filepath.Join(directory, "server.d", "*.yml"))
 	if err != nil {
 		return err
 	}
 	files = append(files, dropins...)
-	legacyDropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yaml"))
+	legacyDropins, err := filepath.Glob(filepath.Join(directory, "server.d", "*.yaml"))
 	if err != nil {
 		return err
 	}
@@ -2020,7 +2054,105 @@ func generatedWebhookSecretNames(document map[string]interface{}) []string {
 	return uniqueStrings(names)
 }
 
-func seedSecretsFromConfig(document map[string]interface{}, cfg *Config) {
+func seedSecretsFromConfigFiles(document map[string]interface{}, serverPath string) (bool, error) {
+	if serverPath == "" {
+		return false, nil
+	}
+	type secretPath struct {
+		source []string
+		target []string
+	}
+	paths := []secretPath{
+		{[]string{"server", "token"}, []string{"server", "token"}},
+		{[]string{"security", "encryption_key"}, []string{"server", "security", "encryption_key"}},
+		{[]string{"security", "encryption_key_version"}, []string{"server", "security", "encryption_key_version"}},
+		{[]string{"notify", "email", "smtp_password"}, []string{"server", "notifications", "email", "smtp", "password"}},
+		{[]string{"db", "password"}, []string{"server", "database", "password"}},
+		{[]string{"db", "token"}, []string{"server", "database", "token"}},
+		{[]string{"db", "url"}, []string{"server", "database", "url"}},
+		{[]string{"cache", "password"}, []string{"server", "cache", "password"}},
+		{[]string{"cache", "url"}, []string{"server", "cache", "url"}},
+		{[]string{"page", "contact", "captcha_secret_key"}, []string{"server", "pages", "contact", "captcha_secret_key"}},
+		{[]string{"ssl", "letsencrypt", "dns_credentials"}, []string{"server", "ssl", "letsencrypt", "dns_credentials"}},
+		{[]string{"data", "cve", "api_key"}, []string{"data", "cve", "api_key"}},
+		{[]string{"backup", "encryption", "password"}, []string{"server", "backup", "encryption_password"}},
+		{[]string{"metrics", "prometheus", "token"}, []string{"server", "metrics", "prometheus", "token"}},
+		{[]string{"metrics", "grafana", "token"}, []string{"server", "metrics", "grafana", "token"}},
+		{[]string{"metrics", "loki", "token", "pull"}, []string{"server", "metrics", "loki", "token", "pull"}},
+		{[]string{"metrics", "loki", "token", "push"}, []string{"server", "metrics", "loki", "token", "push"}},
+		{[]string{"metrics", "loki", "username"}, []string{"server", "metrics", "loki", "username"}},
+		{[]string{"metrics", "loki", "password"}, []string{"server", "metrics", "loki", "password"}},
+		{[]string{"server", "notifications", "email", "smtp", "password"}, []string{"server", "notifications", "email", "smtp", "password"}},
+		{[]string{"server", "database", "password"}, []string{"server", "database", "password"}},
+		{[]string{"server", "database", "token"}, []string{"server", "database", "token"}},
+		{[]string{"server", "database", "url"}, []string{"server", "database", "url"}},
+		{[]string{"server", "cache", "password"}, []string{"server", "cache", "password"}},
+		{[]string{"server", "cache", "url"}, []string{"server", "cache", "url"}},
+		{[]string{"server", "pages", "contact", "captcha_secret_key"}, []string{"server", "pages", "contact", "captcha_secret_key"}},
+		{[]string{"server", "ssl", "letsencrypt", "dns_credentials"}, []string{"server", "ssl", "letsencrypt", "dns_credentials"}},
+		{[]string{"server", "backup", "encryption_password"}, []string{"server", "backup", "encryption_password"}},
+	}
+	files := []string{serverPath}
+	dropInDirectory := filepath.Join(filepath.Dir(serverPath), "server.d")
+	entries, err := os.ReadDir(dropInDirectory)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") || (filepath.Ext(entry.Name()) != ".yml" && filepath.Ext(entry.Name()) != ".yaml") {
+			continue
+		}
+		files = append(files, filepath.Join(dropInDirectory, entry.Name()))
+	}
+	initial := cloneSecretMap(document)
+	changed := false
+	for _, filename := range files {
+		source, err := readYAMLMapIfExists(filename)
+		if err != nil {
+			continue
+		}
+		for _, path := range paths {
+			value, exists := getYAMLPath(source, path.source)
+			if !exists || value == nil || strings.TrimSpace(fmt.Sprint(value)) == "" || fmt.Sprint(value) == "<nil>" {
+				continue
+			}
+			if isConnectionURLPath(path.source) && !isCredentialURL(fmt.Sprint(value)) {
+				continue
+			}
+			if existing, exists := getYAMLPath(initial, path.target); exists && existing != nil && strings.TrimSpace(fmt.Sprint(existing)) != "" && fmt.Sprint(existing) != "<nil>" {
+				continue
+			}
+			setYAMLPathOverride(document, path.target, value)
+			changed = true
+		}
+		contact, ok := asYAMLMap(source["contact"])
+		if ok {
+			for roleName, value := range contact {
+				role, ok := asYAMLMap(value)
+				if !ok {
+					continue
+				}
+				for name, value := range role {
+					if !strings.HasPrefix(name, "webhooks_") || value == nil || strings.TrimSpace(fmt.Sprint(value)) == "" {
+						continue
+					}
+					setYAMLPathOverride(document, []string{"server", "contact", roleName, "webhooks", strings.TrimPrefix(name, "webhooks_")}, value)
+					changed = true
+				}
+			}
+		}
+	}
+	return changed, nil
+}
+
+func isConnectionURLPath(path []string) bool {
+	return (len(path) == 2 && (path[0] == "db" || path[0] == "cache") && path[1] == "url") ||
+		(len(path) == 3 && path[0] == "server" && (path[1] == "database" || path[1] == "cache") && path[2] == "url")
+}
+
+func seedSecretsFromConfig(document map[string]interface{}, cfg *Config) bool {
+	changed := false
 	for _, item := range []struct {
 		path  []string
 		value interface{}
@@ -2030,22 +2162,23 @@ func seedSecretsFromConfig(document map[string]interface{}, cfg *Config) {
 		{[]string{"server", "security", "encryption_key_version"}, cfg.Server.Security.EncryptionKeyVersion},
 		{[]string{"server", "notifications", "email", "smtp", "password"}, cfg.Server.Notifications.Email.SMTP.Password},
 		{[]string{"server", "database", "token"}, cfg.Server.Database.Token},
+		{[]string{"server", "database", "password"}, cfg.Server.Database.Password},
 		{[]string{"server", "cache", "password"}, cfg.Server.Cache.Password},
 		{[]string{"server", "pages", "contact", "captcha_secret_key"}, cfg.Server.Pages.Contact.CaptchaSecretKey},
 		{[]string{"server", "ssl", "letsencrypt", "dns_credentials"}, cfg.Server.SSL.LetsEncrypt.DNSCredentials},
 		{[]string{"data", "cve", "api_key"}, cfg.Data.CVE.APIKey},
 		{[]string{"server", "backup", "encryption_password"}, cfg.Server.Backup.EncryptionPassword},
 	} {
-		setYAMLPathIfMissing(document, item.path, item.value)
+		changed = setYAMLPathIfMissing(document, item.path, item.value) || changed
 	}
 	if isCredentialURL(cfg.Server.Database.URL) {
-		setYAMLPathIfMissing(document, []string{"server", "database", "url"}, cfg.Server.Database.URL)
+		changed = setYAMLPathIfMissing(document, []string{"server", "database", "url"}, cfg.Server.Database.URL) || changed
 	}
 	if isCredentialURL(cfg.Server.Cache.URL) {
-		setYAMLPathIfMissing(document, []string{"server", "cache", "url"}, cfg.Server.Cache.URL)
+		changed = setYAMLPathIfMissing(document, []string{"server", "cache", "url"}, cfg.Server.Cache.URL) || changed
 	}
 	for name, token := range cfg.Server.Metrics.Auth.Tokens {
-		setYAMLPathIfMissing(document, []string{"server", "metrics", "auth", "tokens", name}, token)
+		changed = setYAMLPathIfMissing(document, []string{"server", "metrics", "auth", "tokens", name}, token) || changed
 	}
 	for _, role := range []struct {
 		name      string
@@ -2056,19 +2189,21 @@ func seedSecretsFromConfig(document map[string]interface{}, cfg *Config) {
 		{"dpo", &cfg.Server.Contact.DPO},
 	} {
 		for transport, value := range role.recipient.Webhooks {
-			setYAMLPathIfMissing(document, []string{"server", "contact", role.name, "webhooks", transport}, value)
+			changed = setYAMLPathIfMissing(document, []string{"server", "contact", role.name, "webhooks", transport}, value) || changed
 		}
 	}
+	return changed
 }
 
-func setYAMLPathIfMissing(document map[string]interface{}, path []string, value interface{}) {
+func setYAMLPathIfMissing(document map[string]interface{}, path []string, value interface{}) bool {
 	if value == nil || strings.TrimSpace(fmt.Sprint(value)) == "" || fmt.Sprint(value) == "<nil>" {
-		return
+		return false
 	}
 	if existing, exists := getYAMLPath(document, path); exists && strings.TrimSpace(fmt.Sprint(existing)) != "" && fmt.Sprint(existing) != "<nil>" {
-		return
+		return false
 	}
 	setYAMLPathOverride(document, path, value)
+	return true
 }
 
 func contactRecipient(contact *ContactConfig, role string) (*ContactRecipientConfig, bool) {
@@ -2204,7 +2339,7 @@ func SetMode(path, value string) error {
 		return err
 	}
 	cfg.Server.Mode = value
-	return Save()
+	return saveConfigValue(path, []string{"server", "mode"}, value)
 }
 
 // SetUpdateBranch validates and atomically persists the configured release channel.
@@ -2221,28 +2356,266 @@ func SetUpdateBranch(path, value string) error {
 		return err
 	}
 	cfg.Server.Update.Branch = value
-	return saveAreaValue(path, "maintenance.yml", []string{"server", "update", "branch"}, value)
+	return saveConfigValue(path, []string{"update", "branch"}, value)
 }
 
-func saveAreaValue(configPath, filename string, keyPath []string, value interface{}) error {
-	directory := filepath.Join(filepath.Dir(configPath), "yaml.d")
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		return fmt.Errorf("create configuration area directory: %w", err)
+func saveConfigValue(configPath string, keyPath []string, value interface{}) error {
+	directory := filepath.Dir(configPath)
+	source := configPath
+	dropInDirectory := filepath.Join(directory, "server.d")
+	entries, err := os.ReadDir(dropInDirectory)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("inspect configuration drop-ins: %w", err)
 	}
-	if err := os.Chmod(directory, 0700); err != nil {
-		return fmt.Errorf("secure configuration area directory: %w", err)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || (filepath.Ext(name) != ".yml" && filepath.Ext(name) != ".yaml") {
+			continue
+		}
+		candidate := filepath.Join(dropInDirectory, name)
+		content, readErr := os.ReadFile(candidate)
+		if readErr != nil {
+			return fmt.Errorf("read configuration source %s: %w", candidate, readErr)
+		}
+		var node yaml.Node
+		if yaml.Unmarshal(content, &node) == nil && len(node.Content) > 0 && yamlNodeHasPath(node.Content[0], keyPath...) {
+			source = candidate
+		}
 	}
-	path := filepath.Join(directory, filename)
-	document, err := readYAMLMapIfExists(path)
+	content, err := os.ReadFile(source)
+	if os.IsNotExist(err) {
+		content = []byte("{}\n")
+	} else if err != nil {
+		return fmt.Errorf("read configuration source %s: %w", source, err)
+	}
+	if info, statErr := os.Lstat(source); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("configuration source %s is read-only through a symlink", source)
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(content, &document); err != nil {
+		return fmt.Errorf("parse configuration source %s: %w", source, err)
+	}
+	if len(document.Content) == 0 || document.Content[0].Kind != yaml.MappingNode {
+		document.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
+	}
+	if err := setYAMLNodePath(document.Content[0], keyPath, value); err != nil {
+		return fmt.Errorf("update configuration source %s: %w", source, err)
+	}
+	updated, err := yaml.Marshal(&document)
 	if err != nil {
-		return fmt.Errorf("read configuration area %s: %w", filename, err)
+		return err
 	}
-	setYAMLPathOverride(document, keyPath, value)
-	encoded, err := yaml.Marshal(document)
-	if err != nil {
-		return fmt.Errorf("encode configuration area %s: %w", filename, err)
+	return atomicWriteConfig(source, updated, 0600)
+}
+
+func setYAMLNodePath(node *yaml.Node, path []string, value interface{}) error {
+	if node.Kind != yaml.MappingNode || len(path) == 0 {
+		return fmt.Errorf("configuration path is not a mapping")
 	}
-	return atomicWriteConfig(path, encoded, 0600)
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		if node.Content[index].Value != path[0] {
+			continue
+		}
+		if len(path) == 1 {
+			encoded, err := yaml.Marshal(value)
+			if err != nil {
+				return err
+			}
+			var replacement yaml.Node
+			if err := yaml.Unmarshal(encoded, &replacement); err != nil {
+				return err
+			}
+			previous := node.Content[index+1]
+			next := replacement.Content[0]
+			next.HeadComment = previous.HeadComment
+			next.LineComment = previous.LineComment
+			next.FootComment = previous.FootComment
+			node.Content[index+1] = next
+			return nil
+		}
+		return setYAMLNodePath(node.Content[index+1], path[1:], value)
+	}
+	key := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: path[0]}
+	child := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	if len(path) == 1 {
+		encoded, err := yaml.Marshal(value)
+		if err != nil {
+			return err
+		}
+		var replacement yaml.Node
+		if err := yaml.Unmarshal(encoded, &replacement); err != nil {
+			return err
+		}
+		child = replacement.Content[0]
+	} else if err := setYAMLNodePath(child, path[1:], value); err != nil {
+		return err
+	}
+	node.Content = append(node.Content, key, child)
+	return nil
+}
+
+func removeConfigSecretInputs(configFile string) error {
+	paths := [][]string{
+		{"server", "token"},
+		{"security", "encryption_key"},
+		{"security", "encryption_key_version"},
+		{"server", "security", "encryption_key"},
+		{"server", "security", "encryption_key_version"},
+		{"notify", "email", "smtp_password"},
+		{"server", "notifications", "email", "smtp", "password"},
+		{"db", "password"}, {"db", "token"}, {"db", "url"},
+		{"server", "database", "password"}, {"server", "database", "token"}, {"server", "database", "url"},
+		{"cache", "password"}, {"cache", "url"},
+		{"server", "cache", "password"}, {"server", "cache", "url"},
+		{"page", "contact", "captcha_secret_key"},
+		{"server", "pages", "contact", "captcha_secret_key"},
+		{"ssl", "letsencrypt", "dns_credentials"},
+		{"server", "ssl", "letsencrypt", "dns_credentials"},
+		{"data", "cve", "api_key"},
+		{"backup", "encryption", "password"},
+		{"server", "backup", "encryption_password"},
+		{"metrics", "prometheus", "token"}, {"metrics", "grafana", "token"},
+		{"metrics", "loki", "token", "pull"}, {"metrics", "loki", "token", "push"},
+		{"metrics", "loki", "username"}, {"metrics", "loki", "password"},
+	}
+	for _, service := range []string{"prometheus", "grafana", "loki"} {
+		paths = append(paths, []string{"server", "metrics", "auth", "tokens", service})
+	}
+	for _, role := range []string{"admin", "security", "abuse", "general", "dpo"} {
+		for _, transport := range []string{"telegram", "discord", "slack", "generic"} {
+			paths = append(paths,
+				[]string{"contact", role, "webhooks_" + transport},
+				[]string{"contact", role, "webhooks_" + transport + "_secret"},
+				[]string{"server", "contact", role, "webhooks", transport},
+				[]string{"server", "contact", role, "webhooks", transport + "_secret"},
+			)
+		}
+	}
+	files := []string{configFile}
+	dropInDirectory := filepath.Join(filepath.Dir(configFile), "server.d")
+	entries, err := os.ReadDir(dropInDirectory)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") || (filepath.Ext(entry.Name()) != ".yml" && filepath.Ext(entry.Name()) != ".yaml") {
+			continue
+		}
+		files = append(files, filepath.Join(dropInDirectory, entry.Name()))
+	}
+	for _, filename := range files {
+		content, err := os.ReadFile(filename)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read configuration source %s: %w", filename, err)
+		}
+		var document yaml.Node
+		if err := yaml.Unmarshal(content, &document); err != nil {
+			continue
+		}
+		var source map[string]interface{}
+		if err := yaml.Unmarshal(content, &source); err != nil {
+			continue
+		}
+		if len(document.Content) == 0 || document.Content[0].Kind != yaml.MappingNode {
+			continue
+		}
+		changed := false
+		for _, keyPath := range paths {
+			if isConnectionURLPath(keyPath) {
+				value, exists := getYAMLPath(source, keyPath)
+				if !exists || !isCredentialURL(fmt.Sprint(value)) {
+					continue
+				}
+			}
+			changed = removeConfigYAMLNodePath(document.Content[0], keyPath) || changed
+		}
+		for _, role := range []string{"admin", "security", "abuse", "general", "dpo"} {
+			changed = removeWebhookSecretKeys(document.Content[0], []string{"contact", role}) || changed
+		}
+		if !changed {
+			continue
+		}
+		info, err := os.Lstat(filename)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("configuration source %s cannot be rewritten safely", filename)
+		}
+		if err := atomicWriteConfig(filename+".bak", content, 0600); err != nil {
+			return fmt.Errorf("back up configuration source %s: %w", filename, err)
+		}
+		updated, err := yaml.Marshal(&document)
+		if err != nil {
+			return err
+		}
+		if err := atomicWriteConfig(filename, updated, 0600); err != nil {
+			return fmt.Errorf("rewrite configuration source %s: %w", filename, err)
+		}
+	}
+	return nil
+}
+
+func removeConfigYAMLNodePath(node *yaml.Node, path []string) bool {
+	if node == nil || node.Kind != yaml.MappingNode || len(path) == 0 {
+		return false
+	}
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		if node.Content[index].Value != path[0] {
+			continue
+		}
+		if len(path) == 1 {
+			node.Content = append(node.Content[:index], node.Content[index+2:]...)
+			return true
+		}
+		child := node.Content[index+1]
+		if !removeConfigYAMLNodePath(child, path[1:]) {
+			return false
+		}
+		if child.Kind == yaml.MappingNode && len(child.Content) == 0 {
+			node.Content = append(node.Content[:index], node.Content[index+2:]...)
+		}
+		return true
+	}
+	return false
+}
+
+func removeWebhookSecretKeys(root *yaml.Node, path []string) bool {
+	node := root
+	for _, segment := range path {
+		if node == nil || node.Kind != yaml.MappingNode {
+			return false
+		}
+		found := false
+		for index := 0; index+1 < len(node.Content); index += 2 {
+			if node.Content[index].Value == segment {
+				node = node.Content[index+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if node.Kind != yaml.MappingNode {
+		return false
+	}
+	changed := false
+	for index := 0; index+1 < len(node.Content); {
+		if strings.HasPrefix(node.Content[index].Value, "webhooks_") {
+			node.Content = append(node.Content[:index], node.Content[index+2:]...)
+			changed = true
+			continue
+		}
+		index += 2
+	}
+	return changed
 }
 
 // Reset restores the server settings to project defaults while preserving secrets.yml.
@@ -2261,34 +2634,106 @@ func SeedFirstRun(serverPath string) error {
 		return fmt.Errorf("inspect first-run configuration: %w", err)
 	}
 	cfg := DefaultConfig()
-	databaseDriver := os.Getenv("DATABASE_DRIVER")
-	if databaseDriver != "" {
-		cfg.Server.Database.Driver = databaseDriver
+	databaseType := strings.TrimSpace(os.Getenv("DB_TYPE"))
+	legacyDatabaseDriver := strings.TrimSpace(os.Getenv("DATABASE_DRIVER"))
+	if databaseType != "" && legacyDatabaseDriver != "" && !strings.EqualFold(databaseType, legacyDatabaseDriver) {
+		log.Printf("WARN DB_TYPE overrides deprecated DATABASE_DRIVER")
 	}
-	if value := os.Getenv("DATABASE_URL"); value != "" {
+	if databaseType == "" {
+		databaseType = legacyDatabaseDriver
+	}
+	if databaseType != "" {
+		cfg.Server.Database.Driver = normalizeDatabaseDriver(databaseType)
+	}
+	if value := strings.TrimSpace(os.Getenv("DATABASE_URL")); value != "" {
 		cfg.Server.Database.URL = value
 		scheme := strings.ToLower(strings.SplitN(value, ":", 2)[0])
 		if scheme == "libsql" || scheme == "https" {
-			if databaseDriver != "" && databaseDriver != "libsql" && databaseDriver != "turso" {
-				log.Printf("WARN DATABASE_URL scheme overrides DATABASE_DRIVER")
+			if databaseType != "" && normalizeDatabaseDriver(databaseType) != "libsql" {
+				log.Printf("WARN DATABASE_URL scheme overrides DB_TYPE")
 			}
 			cfg.Server.Database.Driver = "libsql"
 		} else if scheme == "file" || !strings.Contains(value, "://") {
-			if databaseDriver != "" && databaseDriver != "sqlite" && databaseDriver != "sqlite2" && databaseDriver != "sqlite3" {
-				log.Printf("WARN DATABASE_URL scheme overrides DATABASE_DRIVER")
+			if databaseType != "" && normalizeDatabaseDriver(databaseType) != "sqlite" {
+				log.Printf("WARN DATABASE_URL scheme overrides DB_TYPE")
 			}
 			cfg.Server.Database.Driver = "sqlite"
 		}
+	} else {
+		cfg.Server.Database.Host = strings.TrimSpace(os.Getenv("DB_HOST"))
+		cfg.Server.Database.Port = strings.TrimSpace(os.Getenv("DB_PORT"))
+		cfg.Server.Database.Name = strings.TrimSpace(os.Getenv("DB_NAME"))
+		cfg.Server.Database.Username = strings.TrimSpace(os.Getenv("DB_USER"))
+		cfg.Server.Database.Password = os.Getenv("DB_PASSWORD")
+		cfg.Server.Database.Token = os.Getenv("DB_TOKEN")
+		if cfg.Server.Database.Driver == "sqlite" && (strings.HasPrefix(cfg.Server.Database.Host, "file:") || filepath.IsAbs(cfg.Server.Database.Host)) {
+			cfg.Server.Database.URL = cfg.Server.Database.Host
+			cfg.Server.Database.Host = ""
+		} else if cfg.Server.Database.Driver == "libsql" && cfg.Server.Database.Host != "" {
+			cfg.Server.Database.URL = cfg.Server.Database.Host
+			if !strings.Contains(cfg.Server.Database.URL, "://") {
+				cfg.Server.Database.URL = "libsql://" + cfg.Server.Database.URL
+			}
+			cfg.Server.Database.Host = ""
+		}
 	}
-	if value := os.Getenv("CACHE_URL"); value != "" {
+	if value := strings.TrimSpace(os.Getenv("CACHE_URL")); value != "" {
 		cfg.Server.Cache.URL = value
 		switch {
 		case strings.HasPrefix(strings.ToLower(value), "valkey://"), strings.HasPrefix(strings.ToLower(value), "valkeys://"):
 			cfg.Server.Cache.Type = "valkey"
 		case strings.HasPrefix(strings.ToLower(value), "redis://"), strings.HasPrefix(strings.ToLower(value), "rediss://"):
 			cfg.Server.Cache.Type = "redis"
+		case strings.HasPrefix(strings.ToLower(value), "unix://"):
+			cfg.Server.Cache.Type = "valkey"
+		}
+	} else {
+		if cacheType := strings.ToLower(strings.TrimSpace(os.Getenv("CACHE_TYPE"))); cacheType != "" {
+			cfg.Server.Cache.Type = cacheType
+		}
+		if host := strings.TrimSpace(os.Getenv("CACHE_HOST")); host != "" {
+			cfg.Server.Cache.Host = host
+		}
+		if value := strings.TrimSpace(os.Getenv("CACHE_PORT")); value != "" {
+			if port, err := strconv.Atoi(value); err == nil && port >= 0 && port <= 65535 {
+				cfg.Server.Cache.Port = port
+			} else {
+				log.Printf("WARN invalid CACHE_PORT; using the default")
+			}
+		}
+		if value := strings.TrimSpace(os.Getenv("CACHE_DB")); value != "" {
+			if database, err := strconv.Atoi(value); err == nil && database >= 0 {
+				cfg.Server.Cache.DB = database
+			} else {
+				log.Printf("WARN invalid CACHE_DB; using the default")
+			}
+		}
+		cfg.Server.Cache.Username = strings.TrimSpace(os.Getenv("CACHE_USER"))
+		cfg.Server.Cache.Password = os.Getenv("CACHE_PASSWORD")
+	}
+	if value := strings.TrimSpace(os.Getenv("I2P_ENABLED")); value != "" {
+		enabled, err := ParseBool(value, cfg.Server.I2P.Enabled)
+		if err != nil {
+			log.Printf("WARN invalid I2P_ENABLED; using the default")
+		} else {
+			cfg.Server.I2P.Enabled = enabled
 		}
 	}
+	if value := strings.TrimSpace(os.Getenv("SMTP_HOST")); value != "" {
+		cfg.Server.Notifications.Email.SMTP.Host = value
+	}
+	if value := strings.TrimSpace(os.Getenv("SMTP_PORT")); value != "" {
+		cfg.Server.Notifications.Email.SMTP.Port = value
+	}
+	if value := strings.TrimSpace(os.Getenv("SMTP_USERNAME")); value != "" {
+		cfg.Server.Notifications.Email.SMTP.Username = value
+	}
+	if value := strings.TrimSpace(os.Getenv("SMTP_TLS")); value != "" {
+		cfg.Server.Notifications.Email.SMTP.TLS = value
+	}
+	cfg.Server.Notifications.Email.SMTP.Password = os.Getenv("SMTP_PASSWORD")
+	cfg.Server.Notifications.Email.From.Name = os.Getenv("SMTP_FROM_NAME")
+	cfg.Server.Notifications.Email.From.Email = os.Getenv("SMTP_FROM_EMAIL")
 	var secretURLs = make(map[string]string)
 	if isCredentialURL(cfg.Server.Database.URL) {
 		secretURLs["database"] = cfg.Server.Database.URL
@@ -2298,7 +2743,7 @@ func SeedFirstRun(serverPath string) error {
 		secretURLs["cache"] = cfg.Server.Cache.URL
 		cfg.Server.Cache.URL = ""
 	}
-	if len(secretURLs) > 0 {
+	if len(secretURLs) > 0 || cfg.Server.Database.Password != "" || cfg.Server.Database.Token != "" || cfg.Server.Cache.Password != "" || cfg.Server.Notifications.Email.SMTP.Password != "" {
 		secretsPath := filepath.Join(filepath.Dir(serverPath), "secrets.yml")
 		if err := loadSecrets(cfg, secretsPath); err != nil {
 			return fmt.Errorf("initialize first-run secrets: %w", err)
@@ -2308,7 +2753,11 @@ func SeedFirstRun(serverPath string) error {
 			return fmt.Errorf("read first-run secrets: %w", err)
 		}
 		for name, value := range secretURLs {
-			setYAMLPathOverride(secrets, []string{"server", name, "url"}, value)
+			section := name
+			if name == "database" {
+				section = "db"
+			}
+			setYAMLPathOverride(secrets, []string{section, "url"}, value)
 		}
 		if err := writeMergedSecrets(secretsPath, secrets); err != nil {
 			return fmt.Errorf("save first-run URL credentials: %w", err)
@@ -2328,56 +2777,27 @@ func SeedFirstRun(serverPath string) error {
 	if title == "" && tagline == "" {
 		return nil
 	}
-	brandingPath := filepath.Join(filepath.Dir(serverPath), "yaml.d", "branding.yml")
-	if _, err := os.Stat(brandingPath); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect first-run branding configuration: %w", err)
-	}
-	branding := struct {
-		Server struct {
-			Branding BrandingConfig `yaml:"branding"`
-		} `yaml:"server"`
-	}{}
-	branding.Server.Branding.Title = title
-	branding.Server.Branding.Tagline = tagline
-	branding.Server.Branding.Description = tagline
-	encoded, err := yaml.Marshal(branding)
-	if err != nil {
-		return fmt.Errorf("encode first-run branding configuration: %w", err)
-	}
-	if err := writePrivateConfigFile(brandingPath, encoded); err != nil {
-		return fmt.Errorf("write first-run branding configuration: %w", err)
-	}
-	return nil
+	cfg.Server.Branding.Title = title
+	cfg.Server.Branding.Tagline = tagline
+	cfg.Server.Branding.Description = tagline
+	return saveConfig(cfg, serverPath)
 }
 
-func writePrivateConfigFile(path string, content []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
+func normalizeDatabaseDriver(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "sqlite", "sqlite2", "sqlite3":
+		return "sqlite"
+	case "postgres", "pgsql", "postgresql":
+		return "postgres"
+	case "mysql", "mariadb":
+		return "mysql"
+	case "mssql":
+		return "mssql"
+	case "libsql", "turso":
+		return "libsql"
+	default:
+		return strings.ToLower(strings.TrimSpace(value))
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
 }
 
 // saveConfig writes configuration to a YAML file
@@ -2422,8 +2842,13 @@ func saveConfig(cfg *Config, path string) error {
 
 func generateNodeConfigYAML(cfg *Config) (string, error) {
 	type nodeDatabaseConfig struct {
-		Driver string `yaml:"driver"`
-		URL    string `yaml:"url,omitempty"`
+		Driver   string `yaml:"driver"`
+		URL      string `yaml:"url,omitempty"`
+		Host     string `yaml:"host,omitempty"`
+		Port     string `yaml:"port,omitempty"`
+		Name     string `yaml:"name,omitempty"`
+		Username string `yaml:"username,omitempty"`
+		SSLMode  string `yaml:"sslmode,omitempty"`
 	}
 	type nodeCacheConfig struct {
 		Type          string `yaml:"type"`
@@ -2451,13 +2876,14 @@ func generateNodeConfigYAML(cfg *Config) (string, error) {
 		BaseURL   string `yaml:"baseurl"`
 		PIDFile   bool   `yaml:"pidfile"`
 		Daemonize bool   `yaml:"daemonize"`
-		SSL       struct {
-			Cert string `yaml:"cert,omitempty"`
-			Key  string `yaml:"key,omitempty"`
-		} `yaml:"ssl"`
-		TrustedProxies TrustedProxiesConfig `yaml:"trusted_proxies"`
-		Database       nodeDatabaseConfig   `yaml:"database"`
-		Cache          nodeCacheConfig      `yaml:"cache"`
+	}
+	type nodeNotifyEmailConfig struct {
+		SMTPHost     string `yaml:"smtp_host,omitempty"`
+		SMTPPort     string `yaml:"smtp_port,omitempty"`
+		SMTPUsername string `yaml:"smtp_username,omitempty"`
+		SMTPTLS      string `yaml:"smtp_tls,omitempty"`
+		FromName     string `yaml:"from_name,omitempty"`
+		FromEmail    string `yaml:"from_email,omitempty"`
 	}
 	databaseURL, cacheURL := cfg.Server.Database.URL, cfg.Server.Cache.URL
 	if isCredentialURL(databaseURL) {
@@ -2467,26 +2893,37 @@ func generateNodeConfigYAML(cfg *Config) (string, error) {
 		cacheURL = ""
 	}
 	configuration := struct {
-		Server nodeServerConfig `yaml:"server"`
+		Server   nodeServerConfig   `yaml:"server"`
+		Database nodeDatabaseConfig `yaml:"db"`
+		Cache    nodeCacheConfig    `yaml:"cache"`
+		Branding BrandingConfig     `yaml:"branding"`
+		I2P      struct {
+			Enabled bool `yaml:"enabled"`
+		} `yaml:"i2p"`
+		Notify struct {
+			Email nodeNotifyEmailConfig `yaml:"email"`
+		} `yaml:"notify"`
 	}{Server: nodeServerConfig{
 		Port: cfg.Server.Port, Address: cfg.Server.Address, FQDN: cfg.Server.FQDN,
 		Mode: cfg.Server.Mode, BaseURL: cfg.Server.BaseURL, PIDFile: cfg.Server.PIDFile,
 		Daemonize: cfg.Server.Daemonize,
-		SSL: struct {
-			Cert string `yaml:"cert,omitempty"`
-			Key  string `yaml:"key,omitempty"`
-		}{Cert: cfg.Server.SSL.Cert, Key: cfg.Server.SSL.Key},
-		TrustedProxies: cfg.Server.TrustedProxies,
-		Database:       nodeDatabaseConfig{Driver: cfg.Server.Database.Driver, URL: databaseURL},
-		Cache: nodeCacheConfig{
-			Type: cfg.Server.Cache.Type, URL: cacheURL, Host: cfg.Server.Cache.Host,
-			Port: cfg.Server.Cache.Port, Username: cfg.Server.Cache.Username, DB: cfg.Server.Cache.DB,
-			TLS: cfg.Server.Cache.TLS, TLSSkipVerify: cfg.Server.Cache.TLSSkipVerify,
-			TLSCA: cfg.Server.Cache.TLSCA, TLSCert: cfg.Server.Cache.TLSCert, TLSKey: cfg.Server.Cache.TLSKey,
-			PoolSize: cfg.Server.Cache.PoolSize, MinIdle: cfg.Server.Cache.MinIdle,
-			Timeout: cfg.Server.Cache.Timeout, Prefix: cfg.Server.Cache.Prefix, TTL: cfg.Server.Cache.TTL,
-		},
-	}}
+	}, Database: nodeDatabaseConfig{Driver: cfg.Server.Database.Driver, URL: databaseURL, Host: cfg.Server.Database.Host, Port: cfg.Server.Database.Port, Name: cfg.Server.Database.Name, Username: cfg.Server.Database.Username, SSLMode: cfg.Server.Database.SSLMode}, Cache: nodeCacheConfig{
+		Type: cfg.Server.Cache.Type, URL: cacheURL, Host: cfg.Server.Cache.Host,
+		Port: cfg.Server.Cache.Port, Username: cfg.Server.Cache.Username, DB: cfg.Server.Cache.DB,
+		TLS: cfg.Server.Cache.TLS, TLSSkipVerify: cfg.Server.Cache.TLSSkipVerify,
+		TLSCA: cfg.Server.Cache.TLSCA, TLSCert: cfg.Server.Cache.TLSCert, TLSKey: cfg.Server.Cache.TLSKey,
+		PoolSize: cfg.Server.Cache.PoolSize, MinIdle: cfg.Server.Cache.MinIdle,
+		Timeout: cfg.Server.Cache.Timeout, Prefix: cfg.Server.Cache.Prefix, TTL: cfg.Server.Cache.TTL,
+	}, Branding: cfg.Server.Branding, I2P: struct {
+		Enabled bool `yaml:"enabled"`
+	}{Enabled: cfg.Server.I2P.Enabled}, Notify: struct {
+		Email nodeNotifyEmailConfig `yaml:"email"`
+	}{Email: nodeNotifyEmailConfig{
+		SMTPHost: cfg.Server.Notifications.Email.SMTP.Host, SMTPPort: cfg.Server.Notifications.Email.SMTP.Port,
+		SMTPUsername: cfg.Server.Notifications.Email.SMTP.Username, SMTPTLS: cfg.Server.Notifications.Email.SMTP.TLS,
+		FromName: cfg.Server.Notifications.Email.From.Name, FromEmail: cfg.Server.Notifications.Email.From.Email,
+	}},
+	}
 	encoded, err := yaml.Marshal(configuration)
 	if err != nil {
 		return "", err
@@ -2697,25 +3134,13 @@ cli:
 
 // SetPublishPGPKey atomically updates the public-key exposure setting in the web area file.
 func SetPublishPGPKey(configPath string, enabled bool) error {
-	directory := filepath.Join(filepath.Dir(configPath), "yaml.d")
-	path := filepath.Join(directory, "web.yml")
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		return fmt.Errorf("create web configuration directory: %w", err)
-	}
-	if err := os.Chmod(directory, 0700); err != nil {
-		return fmt.Errorf("secure web configuration directory: %w", err)
-	}
-	document, err := readYAMLMapIfExists(path)
+	cfg, err := Load(configPath)
 	if err != nil {
-		return fmt.Errorf("read web configuration: %w", err)
+		return err
 	}
-	setYAMLPath(document, []string{"web", "security", "publish_pgp_key"}, enabled)
-	encoded, err := yaml.Marshal(document)
-	if err != nil {
-		return fmt.Errorf("encode web configuration: %w", err)
-	}
-	if err := atomicWriteConfig(path, encoded, 0600); err != nil {
-		return fmt.Errorf("save PGP publishing setting: %w", err)
+	cfg.Web.Security.PublishPGPKey = enabled
+	if err := saveConfigValue(configPath, []string{"web", "security", "publish_pgp_key"}, enabled); err != nil {
+		return err
 	}
 	mu.Lock()
 	if current != nil {

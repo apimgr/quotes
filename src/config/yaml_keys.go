@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -12,6 +13,14 @@ import (
 var yamlUnmarshalerType = reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
 
 func decodeConfigYAML(file string, content []byte, target interface{}) error {
+	if _, ok := target.(*Config); ok {
+		if normalized, changed, err := normalizeLegacyConfigYAML(content, filepath.Dir(file)); err != nil {
+			legacyMigrationFailed.Store(true)
+			log.Printf("WARN could not normalize legacy configuration in %s: %v", file, err)
+		} else if changed {
+			content = normalized
+		}
+	}
 	var document yaml.Node
 	if err := yaml.Unmarshal(content, &document); err != nil {
 		return err
@@ -19,7 +28,7 @@ func decodeConfigYAML(file string, content []byte, target interface{}) error {
 	if len(document.Content) == 0 || document.Content[0].Tag == "!!null" {
 		return nil
 	}
-	if configuration, ok := target.(*Config); ok && yamlNodeHasPath(document.Content[0], "server", "i18n", "default_language") {
+	if configuration, ok := target.(*Config); ok && (yamlNodeHasPath(document.Content[0], "i18n", "default_language") || yamlNodeHasPath(document.Content[0], "server", "i18n", "default_language")) {
 		configuration.Server.I18N.DefaultLanguageConfigured = true
 	}
 	value := reflect.ValueOf(target)
@@ -178,6 +187,39 @@ func applyConfigYAMLNode(file string, node *yaml.Node, target reflect.Value, pre
 }
 
 func yamlField(target reflect.Value, name string) reflect.Value {
+	if target.Type() == reflect.TypeOf(Config{}) {
+		if name == "config" {
+			return target.FieldByName("ConfigDir")
+		}
+		server := target.FieldByName("Server")
+		aliases := map[string]string{
+			"db": "Database", "database": "Database", "cache": "Cache",
+			"ssl": "SSL", "metrics": "Metrics", "tor": "Tor", "i2p": "I2P",
+			"log": "Logging", "scheduler": "Scheduler", "notify": "Notifications",
+			"backup": "Backup", "security": "Security", "privacy": "Privacy",
+			"tracking": "Tracking", "contact": "Contact", "page": "Pages",
+			"limit": "RateLimit", "rate_limit": "RateLimit", "update": "Update",
+			"tokens": "Tokens", "geoip": "GeoIP", "proxy": "TrustedProxies",
+			"i18n": "I18N", "branding": "Branding",
+		}
+		if fieldName, ok := aliases[name]; ok {
+			return server.FieldByName(fieldName)
+		}
+	}
+	if target.Type().Name() == "WebConfig" && name == "cors" {
+		return target.FieldByName("Security").FieldByName("CORS")
+	}
+	if target.Type().Name() == "EmailConfig" {
+		fields := map[string][2]string{
+			"smtp_host": {"SMTP", "Host"}, "smtp_port": {"SMTP", "Port"},
+			"smtp_username": {"SMTP", "Username"}, "smtp_password": {"SMTP", "Password"},
+			"smtp_tls": {"SMTP", "TLS"}, "from_name": {"From", "Name"},
+			"from_email": {"From", "Email"},
+		}
+		if field, ok := fields[name]; ok {
+			return target.FieldByName(field[0]).FieldByName(field[1])
+		}
+	}
 	if target.Type().Name() == "ServerConfig" && name == "logging" {
 		return target.FieldByName("Logging")
 	}

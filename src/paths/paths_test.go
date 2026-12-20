@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -56,6 +57,48 @@ func TestSafeDirPathPreservesAbsoluteAndRejectsUnsafeInput(t *testing.T) {
 		if _, err := SafeDirPath(input); err == nil {
 			t.Errorf("SafeDirPath accepted %q", input)
 		}
+	}
+}
+
+func TestSafePathNormalizesIdentifiersAndRejectsTraversal(t *testing.T) {
+	for input, want := range map[string]string{
+		"/myadmin/":  "myadmin",
+		"//admin":    "admin",
+		"/my//admin": "my/admin",
+		"///a//b///": "a/b",
+	} {
+		got, err := SafePath(input)
+		if err != nil || got != want {
+			t.Errorf("SafePath(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	for _, input := range []string{"/../admin", "/server/admin/../secret", "....", "/Admin", "/server/<script>"} {
+		if _, err := SafePath(input); err == nil {
+			t.Errorf("SafePath accepted %q", input)
+		}
+	}
+}
+
+func TestSafeResourcePathPreservesNamesAndRejectsUnsafeSegments(t *testing.T) {
+	got, err := SafeResourcePath("/static/css/Report_2024..pdf")
+	if err != nil || got != "static/css/Report_2024..pdf" {
+		t.Fatalf("SafeResourcePath returned %q, %v", got, err)
+	}
+	for _, input := range []string{"", "../secret", "folder/..", `.hidden`, `folder\\secret`, strings.Repeat("a", 256)} {
+		if _, err := SafeResourcePath(input); err == nil {
+			t.Errorf("SafeResourcePath accepted %q", input)
+		}
+	}
+}
+
+func TestSafeFilePathStaysInsideBaseDirectory(t *testing.T) {
+	base := t.TempDir()
+	got, err := SafeFilePath(base, "css/main.css")
+	if err != nil || got != filepath.Join(base, "css", "main.css") {
+		t.Fatalf("SafeFilePath returned %q, %v", got, err)
+	}
+	if _, err := SafeFilePath(base, "../outside"); err == nil {
+		t.Fatal("SafeFilePath accepted traversal")
 	}
 }
 

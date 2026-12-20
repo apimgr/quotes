@@ -71,6 +71,21 @@ func TestInitializeAndModeHelpers(t *testing.T) {
 	if got := GetCacheHeaders(); got["Cache-Control"] != "public, max-age=31536000, immutable" {
 		t.Fatalf("production cache headers = %#v", got)
 	}
+	if err := Configure("debug", true, "production", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !IsDevelopment() || IsProduction() || !IsDebugEnabled() || ShouldCacheTemplates() || ShouldCacheStaticFiles() {
+		t.Fatal("debug mode did not inherit development behavior")
+	}
+	if got := GetAppModeString(); got != "debug [debugging]" {
+		t.Fatalf("debug mode string = %q", got)
+	}
+	if err := Configure("debug", true, "production", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if GetAppModeString() != "debug" || IsDebugEnabled() {
+		t.Fatal("explicit debug=false did not disable diagnostics in debug mode")
+	}
 }
 
 func TestConfigureModeAndDebugPriority(t *testing.T) {

@@ -43,6 +43,10 @@
     "breadcrumb": "Ruta de navegación",
     "footer_navigation": "Navegación del pie de página"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "Explora citas y chistes originales de las colecciones de Quotes."
+  },
   "home": {
     "title": "Quotes",
     "lead": "Encuentra una idea, una sonrisa o un poco de inspiración.",
@@ -148,6 +152,10 @@
     "active_connections": "Conexiones activas",
     "quotes": "Citas",
     "last_checked": "Última comprobación",
+    "degraded_reasons_title": "Motivos del funcionamiento degradado",
+    "degraded_reasons": {
+      "config_migration_failed": "No se pudo migrar un valor de configuración anterior"
+    },
     "check": {
       "database": "Base de datos",
       "cache": "Caché",
@@ -946,6 +954,7 @@
       "get_server_help": "Mostrar el centro de ayuda",
       "get_server_help_mcp": "Mostrar instrucciones de conexión MCP",
       "post_server_consent": "Guardar la elección de consentimiento de cookies del visitante",
+      "post_server_announcements_dismiss": "Descartar un aviso de la página principal",
       "post_server_ccpa": "Guardar la elección de exclusión de CCPA del visitante",
       "get_server_dpo": "Mostrar información de contacto de protección de datos",
       "get_server_security": "Mostrar información para informar de problemas de seguridad",
@@ -974,6 +983,7 @@
       "get_api_api_version_quotes_txt": "Enumerar citas en formato de texto sin formato",
       "get_api_api_version_quotes_random_txt": "Obtener una cita aleatoria en formato de texto sin formato",
       "get_api_api_version_server_help": "Consultar el contenido de ayuda y los enlaces registrados",
+      "get_api_api_version_homepage": "Consultar el contenido localizado de la página principal",
       "get_api_api_version_server_about": "Consultar información del proyecto",
       "get_api_api_version_server_terms": "Consultar los términos del servicio",
       "get_api_api_version_server_privacy": "Consultar la política de privacidad y la información de consentimiento",
@@ -1030,14 +1040,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "Revocar el token de propietario principal y sus datos",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "Revelar el token de propietario principal",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "Rotar el token de propietario principal",
-      "post_server_preferences_tokens_id_reveal": "Revelar un token de propietario vinculado",
-      "post_server_preferences_tokens_id_rotate": "Rotar un token de propietario vinculado",
-      "post_server_preferences_tokens_id_revoke": "Revocar un token de propietario vinculado",
-      "post_server_preferences_tokens_id_update": "Actualizar los metadatos del token de propietario vinculado",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "Revelar un token de propietario vinculado",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "Rotar un token de propietario vinculado",
-      "patch_api_api_version_server_preferences_tokens_id": "Actualizar los metadatos del token de propietario vinculado",
-      "delete_api_api_version_server_preferences_tokens_id": "Revocar un token de propietario vinculado",
+      "post_server_preferences_tokens_token_id_reveal": "Revelar un token de propietario vinculado",
+      "post_server_preferences_tokens_token_id_rotate": "Rotar un token de propietario vinculado",
+      "post_server_preferences_tokens_token_id_revoke": "Revocar un token de propietario vinculado",
+      "post_server_preferences_tokens_token_id_update": "Actualizar los metadatos del token de propietario vinculado",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "Revelar un token de propietario vinculado",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "Rotar un token de propietario vinculado",
+      "patch_api_api_version_server_preferences_tokens_token_id": "Actualizar los metadatos del token de propietario vinculado",
+      "delete_api_api_version_server_preferences_tokens_token_id": "Revocar un token de propietario vinculado",
       "post_server_preferences_token_create": "Emitir un token de propietario principal desde el formulario del navegador",
       "post_server_preferences_token_restore": "Restaurar el acceso al token de propietario en este navegador",
       "post_server_preferences_token_forget": "Olvidar el acceso al token de propietario en este navegador",

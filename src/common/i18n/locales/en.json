@@ -43,6 +43,10 @@
     "breadcrumb": "Breadcrumb",
     "footer_navigation": "Footer navigation"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "Browse original quotes and jokes from the Quotes collections."
+  },
   "home": {
     "title": "Quotes",
     "lead": "Find a thought, a laugh, or a little inspiration.",
@@ -148,6 +152,10 @@
     "active_connections": "Active connections",
     "quotes": "Quotes",
     "last_checked": "Last checked",
+    "degraded_reasons_title": "Degraded reasons",
+    "degraded_reasons": {
+      "config_migration_failed": "A legacy configuration value could not be migrated"
+    },
     "check": {
       "database": "Database",
       "cache": "Cache",
@@ -946,6 +954,7 @@
       "get_server_help": "Render the help hub",
       "get_server_help_mcp": "Render MCP connection instructions",
       "post_server_consent": "Save the visitor's cookie consent choice",
+      "post_server_announcements_dismiss": "Dismiss a homepage announcement",
       "post_server_ccpa": "Save the visitor's CCPA opt-out choice",
       "get_server_dpo": "Render data protection contact information",
       "get_server_security": "Render security reporting information",
@@ -974,6 +983,7 @@
       "get_api_api_version_quotes_txt": "List quotes using the plain-text representation",
       "get_api_api_version_quotes_random_txt": "Read one random quote using the plain-text representation",
       "get_api_api_version_server_help": "Read the help content and registered help links",
+      "get_api_api_version_homepage": "Read localized homepage content",
       "get_api_api_version_server_about": "Read project information",
       "get_api_api_version_server_terms": "Read the terms of service",
       "get_api_api_version_server_privacy": "Read privacy policy and consent information",
@@ -1030,14 +1040,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "Revoke the primary owner and its data",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "Reveal the primary owner token",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "Rotate the primary owner token",
-      "post_server_preferences_tokens_id_reveal": "Reveal a linked owner token",
-      "post_server_preferences_tokens_id_rotate": "Rotate a linked owner token",
-      "post_server_preferences_tokens_id_revoke": "Revoke a linked owner token",
-      "post_server_preferences_tokens_id_update": "Update linked owner token metadata",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "Reveal a linked owner token",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "Rotate a linked owner token",
-      "patch_api_api_version_server_preferences_tokens_id": "Update linked owner token metadata",
-      "delete_api_api_version_server_preferences_tokens_id": "Revoke a linked owner token",
+      "post_server_preferences_tokens_token_id_reveal": "Reveal a linked owner token",
+      "post_server_preferences_tokens_token_id_rotate": "Rotate a linked owner token",
+      "post_server_preferences_tokens_token_id_revoke": "Revoke a linked owner token",
+      "post_server_preferences_tokens_token_id_update": "Update linked owner token metadata",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "Reveal a linked owner token",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "Rotate a linked owner token",
+      "patch_api_api_version_server_preferences_tokens_token_id": "Update linked owner token metadata",
+      "delete_api_api_version_server_preferences_tokens_token_id": "Revoke a linked owner token",
       "post_server_preferences_token_create": "Issue a primary owner token from the browser form",
       "post_server_preferences_token_restore": "Restore owner token access in this browser",
       "post_server_preferences_token_forget": "Forget owner token access in this browser",

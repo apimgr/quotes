@@ -107,7 +107,7 @@ The server stores configuration under the platform-specific configuration direct
 
 ## API
 
-REST uses `/api/v1/`; GraphQL is at `/api/v1/server/graphql`; OpenAPI JSON is at `/api/v1/server/swagger`. Browser API references are at `/server/docs/swagger` and `/server/docs/graphql`. MCP is at `/api/v1/server/mcp` and requires a valid Bearer token. The operator may use `server.token` for their own tooling; each standing MCP client should use a separate linked token. Linked tokens have `read` or `read-write` scope; token management is available at `/server/preferences/tokens`.
+REST uses `/api/v1/`; localized homepage data is available at `/api/v1/homepage`; GraphQL is at `/api/v1/server/graphql`; OpenAPI JSON is at `/api/v1/server/swagger`. Browser API references are at `/server/docs/swagger` and `/server/docs/graphql`. MCP is at `/api/v1/server/mcp` and requires a valid Bearer token. The operator may use `server.token` for their own tooling; each standing MCP client should use a separate linked token. Linked tokens have `read` or `read-write` scope; token management is available at `/server/preferences/tokens`.
 
 See the [API reference](docs/api.md) for routes, formats, and authentication behavior.
 

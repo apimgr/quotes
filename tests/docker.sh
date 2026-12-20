@@ -68,7 +68,7 @@ if timeout -k 30 "${DOCKER_TIMEOUT:-3600}" docker run --rm --no-healthcheck -i -
   -v "$bin_dir:/app:ro" \
   -v "$build_dir/runtime/config:/config" -v "$build_dir/runtime/data:/data" \
   -v "$build_dir/runtime/cache:/cache" -v "$build_dir/runtime/log:/log" \
-  alpine:latest sh -s -- "$project_name" >"$test_log" 2>&1 <<'ALPINE_TEST'; then
+  alpine:latest sh -s -- "$project_name" >"$test_log" 2>&1 <<'ALPINE_TEST'
 set -eu
 project=$1
 apk add --no-cache curl bash file jq tor i2pd tzdata ca-certificates >/dev/null
@@ -206,6 +206,7 @@ if [ "$failures" -ne 0 ]; then
 fi
 echo 'All basic checks passed.'
 ALPINE_TEST
+then
   cat "$test_log"
 else
   run_status=$?

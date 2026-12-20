@@ -751,7 +751,7 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 					_ = listener.Close()
 					return serverCLIError("generate_metrics_token", nil, err)
 				}
-				generatedMetricTokens = append(generatedMetricTokens, "server.metrics.auth.tokens."+name)
+				generatedMetricTokens = append(generatedMetricTokens, "metrics."+name+".token")
 			}
 		}
 		if err := config.SaveMetricsTokens(filepath.Join(dirs.Config, "secrets.yml"), tokens); err != nil {
@@ -1528,17 +1528,20 @@ func configuredListenAddress(configFile string) (string, string, error) {
 
 func configuredServerLanguage(configFile, fallback string) string {
 	language, configured := serverLanguageFromFile(configFile)
-	dropInDirectory := filepath.Join(filepath.Dir(configFile), "yaml.d")
+	dropInDirectory := filepath.Join(filepath.Dir(configFile), "server.d")
+	if _, err := os.Stat(dropInDirectory); os.IsNotExist(err) {
+		dropInDirectory = filepath.Join(filepath.Dir(configFile), "yaml.d")
+	}
 	entries, err := os.ReadDir(dropInDirectory)
 	if err == nil {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			name := entry.Name()
 			extension := strings.ToLower(filepath.Ext(name))
-			if strings.HasPrefix(name, ".") || entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || (extension != ".yml" && extension != ".yaml") {
+			if strings.HasPrefix(name, ".") || entry.IsDir() || (extension != ".yml" && extension != ".yaml") {
 				continue
 			}
-			info, infoErr := entry.Info()
+			info, infoErr := os.Stat(filepath.Join(dropInDirectory, name))
 			if infoErr != nil || !info.Mode().IsRegular() {
 				continue
 			}
@@ -1562,11 +1565,13 @@ func serverLanguageFromFile(path string) (string, bool) {
 	if err := yaml.Unmarshal(data, &values); err != nil {
 		return "", false
 	}
-	server, ok := values["server"].(map[string]interface{})
+	i18nValues, ok := values["i18n"].(map[string]interface{})
 	if !ok {
-		return "", false
+		server, serverOK := values["server"].(map[string]interface{})
+		if serverOK {
+			i18nValues, ok = server["i18n"].(map[string]interface{})
+		}
 	}
-	i18nValues, ok := server["i18n"].(map[string]interface{})
 	if !ok {
 		return "", false
 	}

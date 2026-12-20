@@ -221,9 +221,9 @@ echo '=== I2P integration ==='
 check 'i2pd binary installed' command -v i2pd
 check 'I2P disabled by default on a system container' test "$(overlay i2p enabled)" = false
 check 'I2P status disabled by default' test "$(overlay i2p status)" = disabled
-install_dir="/etc/${INTERNAL_ORG}/${INTERNAL_NAME}/yaml.d"
+install_dir="/etc/${INTERNAL_ORG}/${INTERNAL_NAME}/server.d"
 mkdir -p "$install_dir"
-printf 'server:\n  i2p:\n    enabled: true\n' > "$install_dir/50-i2p.yml"
+printf 'i2p:\n  enabled: true\n' > "$install_dir/50-i2p.yml"
 chown "$INTERNAL_NAME:$INTERNAL_NAME" "$install_dir" "$install_dir/50-i2p.yml"
 chmod 0700 "$install_dir"; chmod 0600 "$install_dir/50-i2p.yml"
 "$PROJECT_NAME" --service restart
@@ -262,7 +262,7 @@ check 'I2P status disabled without provider' test "$(overlay i2p status)" = disa
 check 'I2P provider none without provider' test "$(overlay i2p provider)" = none
 check 'I2P checks omitted without provider' test "$(health | jq '(.checks | has("i2p"))')" = false
 mv "${i2pd_binary}.hidden" "$i2pd_binary"
-rm -f "/etc/${INTERNAL_ORG}/${INTERNAL_NAME}/yaml.d/50-i2p.yml"
+rm -f "/etc/${INTERNAL_ORG}/${INTERNAL_NAME}/server.d/50-i2p.yml"
 "$PROJECT_NAME" --service restart
 check 'I2P returns to the system-container default after removing drop-in' wait_for 90 i2p_disabled
 if health | grep -Eq '/(etc|var|home|config|data)/'; then fail 'health response does not leak filesystem paths'; fi

@@ -43,6 +43,10 @@
     "breadcrumb": "Brotkrumennavigation",
     "footer_navigation": "Fußzeilennavigation"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "Entdecke originelle Zitate und Witze aus den Quotes-Sammlungen."
+  },
   "home": {
     "title": "Quotes",
     "lead": "Finde einen Gedanken, ein Lachen oder etwas Inspiration.",
@@ -148,6 +152,10 @@
     "active_connections": "Aktive Verbindungen",
     "quotes": "Zitate",
     "last_checked": "Zuletzt geprüft",
+    "degraded_reasons_title": "Gründe für den eingeschränkten Betrieb",
+    "degraded_reasons": {
+      "config_migration_failed": "Ein älterer Konfigurationswert konnte nicht migriert werden"
+    },
     "check": {
       "database": "Datenbank",
       "cache": "Cache",
@@ -946,6 +954,7 @@
       "get_server_help": "Die Hilfeübersicht rendern",
       "get_server_help_mcp": "MCP-Verbindungsanleitung rendern",
       "post_server_consent": "Cookie-Einwilligung des Besuchers speichern",
+      "post_server_announcements_dismiss": "Eine Startseitenankündigung ausblenden",
       "post_server_ccpa": "CCPA-Abwahl des Besuchers speichern",
       "get_server_dpo": "Kontaktinformationen zum Datenschutz rendern",
       "get_server_security": "Informationen zur Meldung von Sicherheitsproblemen rendern",
@@ -974,6 +983,7 @@
       "get_api_api_version_quotes_txt": "Zitate im Klartextformat auflisten",
       "get_api_api_version_quotes_random_txt": "Ein zufälliges Zitat im Klartextformat abrufen",
       "get_api_api_version_server_help": "Hilfeinhalt und registrierte Hilfelinks abrufen",
+      "get_api_api_version_homepage": "Lokalisierte Startseiteninhalte abrufen",
       "get_api_api_version_server_about": "Projektinformationen abrufen",
       "get_api_api_version_server_terms": "Nutzungsbedingungen abrufen",
       "get_api_api_version_server_privacy": "Datenschutzerklärung und Einwilligungsinformationen abrufen",
@@ -1030,14 +1040,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "Primäres Eigentümer-Token und zugehörige Daten widerrufen",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "Primäres Eigentümer-Token anzeigen",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "Primäres Eigentümer-Token rotieren",
-      "post_server_preferences_tokens_id_reveal": "Verknüpftes Eigentümer-Token anzeigen",
-      "post_server_preferences_tokens_id_rotate": "Verknüpftes Eigentümer-Token rotieren",
-      "post_server_preferences_tokens_id_revoke": "Verknüpftes Eigentümer-Token widerrufen",
-      "post_server_preferences_tokens_id_update": "Metadaten des verknüpften Eigentümer-Tokens aktualisieren",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "Verknüpftes Eigentümer-Token anzeigen",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "Verknüpftes Eigentümer-Token rotieren",
-      "patch_api_api_version_server_preferences_tokens_id": "Metadaten des verknüpften Eigentümer-Tokens aktualisieren",
-      "delete_api_api_version_server_preferences_tokens_id": "Verknüpftes Eigentümer-Token widerrufen",
+      "post_server_preferences_tokens_token_id_reveal": "Verknüpftes Eigentümer-Token anzeigen",
+      "post_server_preferences_tokens_token_id_rotate": "Verknüpftes Eigentümer-Token rotieren",
+      "post_server_preferences_tokens_token_id_revoke": "Verknüpftes Eigentümer-Token widerrufen",
+      "post_server_preferences_tokens_token_id_update": "Metadaten des verknüpften Eigentümer-Tokens aktualisieren",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "Verknüpftes Eigentümer-Token anzeigen",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "Verknüpftes Eigentümer-Token rotieren",
+      "patch_api_api_version_server_preferences_tokens_token_id": "Metadaten des verknüpften Eigentümer-Tokens aktualisieren",
+      "delete_api_api_version_server_preferences_tokens_token_id": "Verknüpftes Eigentümer-Token widerrufen",
       "post_server_preferences_token_create": "Primäres Eigentümer-Token über das Browserformular ausstellen",
       "post_server_preferences_token_restore": "Zugriff auf Eigentümer-Token in diesem Browser wiederherstellen",
       "post_server_preferences_token_forget": "Zugriff auf Eigentümer-Token in diesem Browser vergessen",

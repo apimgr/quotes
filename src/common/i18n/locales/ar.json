@@ -43,6 +43,10 @@
     "breadcrumb": "مسار التنقل",
     "footer_navigation": "تنقل التذييل"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "تصفح الاقتباسات والنكات الأصلية من مجموعات Quotes."
+  },
   "home": {
     "title": "Quotes",
     "lead": "اعثر على فكرة أو ابتسامة أو قليل من الإلهام.",
@@ -148,6 +152,10 @@
     "active_connections": "الاتصالات النشطة",
     "quotes": "الاقتباسات",
     "last_checked": "آخر فحص",
+    "degraded_reasons_title": "أسباب تراجع الأداء",
+    "degraded_reasons": {
+      "config_migration_failed": "تعذّر ترحيل قيمة إعدادات قديمة"
+    },
     "check": {
       "database": "قاعدة البيانات",
       "cache": "ذاكرة التخزين المؤقت",
@@ -990,6 +998,7 @@
       "get_server_help": "عرض مركز المساعدة",
       "get_server_help_mcp": "عرض تعليمات الاتصال بـ MCP",
       "post_server_consent": "حفظ اختيار الزائر للموافقة على ملفات تعريف الارتباط",
+      "post_server_announcements_dismiss": "إخفاء إعلان من الصفحة الرئيسية",
       "post_server_ccpa": "حفظ اختيار الزائر لإلغاء الاشتراك وفق CCPA",
       "get_server_dpo": "عرض معلومات الاتصال بحماية البيانات",
       "get_server_security": "عرض معلومات الإبلاغ عن مشكلات الأمان",
@@ -1018,6 +1027,7 @@
       "get_api_api_version_quotes_txt": "عرض الاقتباسات بصيغة النص العادي",
       "get_api_api_version_quotes_random_txt": "قراءة اقتباس عشوائي بصيغة النص العادي",
       "get_api_api_version_server_help": "قراءة محتوى المساعدة وروابطها المسجّلة",
+      "get_api_api_version_homepage": "قراءة محتوى الصفحة الرئيسية المترجم",
       "get_api_api_version_server_about": "قراءة معلومات المشروع",
       "get_api_api_version_server_terms": "قراءة شروط الخدمة",
       "get_api_api_version_server_privacy": "قراءة سياسة الخصوصية ومعلومات الموافقة",
@@ -1070,14 +1080,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "إبطال المالك الأساسي وبياناته",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "إظهار رمز المالك الأساسي",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "تدوير رمز المالك الأساسي",
-      "post_server_preferences_tokens_id_reveal": "إظهار رمز مالك مرتبط",
-      "post_server_preferences_tokens_id_rotate": "تدوير رمز مالك مرتبط",
-      "post_server_preferences_tokens_id_revoke": "إبطال رمز مالك مرتبط",
-      "post_server_preferences_tokens_id_update": "تحديث بيانات رمز المالك المرتبط الوصفية",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "إظهار رمز مالك مرتبط",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "تدوير رمز مالك مرتبط",
-      "patch_api_api_version_server_preferences_tokens_id": "تحديث بيانات رمز المالك المرتبط الوصفية",
-      "delete_api_api_version_server_preferences_tokens_id": "إبطال رمز مالك مرتبط",
+      "post_server_preferences_tokens_token_id_reveal": "إظهار رمز مالك مرتبط",
+      "post_server_preferences_tokens_token_id_rotate": "تدوير رمز مالك مرتبط",
+      "post_server_preferences_tokens_token_id_revoke": "إبطال رمز مالك مرتبط",
+      "post_server_preferences_tokens_token_id_update": "تحديث بيانات رمز المالك المرتبط الوصفية",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "إظهار رمز مالك مرتبط",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "تدوير رمز مالك مرتبط",
+      "patch_api_api_version_server_preferences_tokens_token_id": "تحديث بيانات رمز المالك المرتبط الوصفية",
+      "delete_api_api_version_server_preferences_tokens_token_id": "إبطال رمز مالك مرتبط",
       "post_server_preferences_token_create": "إصدار رمز المالك الأساسي من نموذج المتصفح",
       "post_server_preferences_token_restore": "استعادة الوصول إلى رمز المالك في هذا المتصفح",
       "post_server_preferences_token_forget": "نسيان الوصول إلى رمز المالك في هذا المتصفح",

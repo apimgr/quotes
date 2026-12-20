@@ -43,6 +43,10 @@
     "breadcrumb": "Fil d’Ariane",
     "footer_navigation": "Navigation de pied de page"
   },
+  "homepage": {
+    "title": "{project_name}",
+    "description": "Découvrez des citations et des blagues originales des collections Quotes."
+  },
   "home": {
     "title": "Quotes",
     "lead": "Trouvez une idée, un sourire ou un peu d’inspiration.",
@@ -148,6 +152,10 @@
     "active_connections": "Connexions actives",
     "quotes": "Citations",
     "last_checked": "Dernière vérification",
+    "degraded_reasons_title": "Causes du fonctionnement dégradé",
+    "degraded_reasons": {
+      "config_migration_failed": "Une ancienne valeur de configuration n’a pas pu être migrée"
+    },
     "check": {
       "database": "Base de données",
       "cache": "Cache",
@@ -946,6 +954,7 @@
       "get_server_help": "Afficher le centre d’aide",
       "get_server_help_mcp": "Afficher les instructions de connexion MCP",
       "post_server_consent": "Enregistrer le choix de consentement aux cookies du visiteur",
+      "post_server_announcements_dismiss": "Masquer une annonce de la page d’accueil",
       "post_server_ccpa": "Enregistrer le choix de retrait CCPA du visiteur",
       "get_server_dpo": "Afficher les coordonnées de protection des données",
       "get_server_security": "Afficher les informations de signalement de sécurité",
@@ -974,6 +983,7 @@
       "get_api_api_version_quotes_txt": "Lister les citations au format texte brut",
       "get_api_api_version_quotes_random_txt": "Consulter une citation aléatoire au format texte brut",
       "get_api_api_version_server_help": "Consulter le contenu d’aide et les liens d’aide enregistrés",
+      "get_api_api_version_homepage": "Consulter le contenu localisé de la page d’accueil",
       "get_api_api_version_server_about": "Consulter les informations sur le projet",
       "get_api_api_version_server_terms": "Consulter les conditions d’utilisation",
       "get_api_api_version_server_privacy": "Consulter la politique de confidentialité et les informations de consentement",
@@ -1026,14 +1036,14 @@
       "delete_api_api_version_server_preferences_tokens_primary": "Révoquer le propriétaire principal et ses données",
       "post_api_api_version_server_preferences_tokens_primary_reveal": "Révéler le jeton propriétaire principal",
       "post_api_api_version_server_preferences_tokens_primary_rotate": "Renouveler le jeton propriétaire principal",
-      "post_server_preferences_tokens_id_reveal": "Révéler un jeton propriétaire lié",
-      "post_server_preferences_tokens_id_rotate": "Renouveler un jeton propriétaire lié",
-      "post_server_preferences_tokens_id_revoke": "Révoquer un jeton propriétaire lié",
-      "post_server_preferences_tokens_id_update": "Mettre à jour les métadonnées du jeton propriétaire lié",
-      "post_api_api_version_server_preferences_tokens_id_reveal": "Révéler un jeton propriétaire lié",
-      "post_api_api_version_server_preferences_tokens_id_rotate": "Renouveler un jeton propriétaire lié",
-      "patch_api_api_version_server_preferences_tokens_id": "Mettre à jour les métadonnées du jeton propriétaire lié",
-      "delete_api_api_version_server_preferences_tokens_id": "Révoquer un jeton propriétaire lié",
+      "post_server_preferences_tokens_token_id_reveal": "Révéler un jeton propriétaire lié",
+      "post_server_preferences_tokens_token_id_rotate": "Renouveler un jeton propriétaire lié",
+      "post_server_preferences_tokens_token_id_revoke": "Révoquer un jeton propriétaire lié",
+      "post_server_preferences_tokens_token_id_update": "Mettre à jour les métadonnées du jeton propriétaire lié",
+      "post_api_api_version_server_preferences_tokens_token_id_reveal": "Révéler un jeton propriétaire lié",
+      "post_api_api_version_server_preferences_tokens_token_id_rotate": "Renouveler un jeton propriétaire lié",
+      "patch_api_api_version_server_preferences_tokens_token_id": "Mettre à jour les métadonnées du jeton propriétaire lié",
+      "delete_api_api_version_server_preferences_tokens_token_id": "Révoquer un jeton propriétaire lié",
       "post_server_preferences_token_create": "Émettre un jeton propriétaire principal depuis le formulaire du navigateur",
       "post_server_preferences_token_restore": "Restaurer l’accès au jeton propriétaire dans ce navigateur",
       "post_server_preferences_token_forget": "Oublier l’accès au jeton propriétaire dans ce navigateur",

@@ -39,7 +39,7 @@ type KindConfig struct {
 	Compress bool
 }
 
-// Config is the logging-only view of server.logs. The caller maps its
+// Config is the logging-only view of log.*. The caller maps its
 // application configuration into this type before opening the subsystem.
 type Config struct {
 	Directory   string

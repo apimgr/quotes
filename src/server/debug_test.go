@@ -69,6 +69,18 @@ func TestDebugRoutesRequireDebugModeAndOperatorToken(t *testing.T) {
 	if response.Code != http.StatusOK || response.Body.String() != filepath.Base(os.Args[0])+"\n" {
 		t.Fatalf("redacted cmdline response = %d %q", response.Code, response.Body.String())
 	}
+	request = httptest.NewRequest(http.MethodPost, "/debug/pprof/symbol", strings.NewReader("0x0\n"))
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated pprof symbol lookup returned %d", response.Code)
+	}
+	request.Header.Set("Authorization", "Bearer operator-secret")
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("authenticated pprof symbol lookup returned %d", response.Code)
+	}
 }
 
 func TestRedactDebugConfigMasksCredentialAndConnectionFields(t *testing.T) {

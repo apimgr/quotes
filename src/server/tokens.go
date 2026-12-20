@@ -397,7 +397,7 @@ func linkedTokenSummary(ctx context.Context, service *owners.Service, owner owne
 }
 
 func tokenID(r *http.Request) (string, error) {
-	id := r.PathValue("id")
+	id := r.PathValue("token_id")
 	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' || id[14] != '7' || (id[19] != '8' && id[19] != '9' && id[19] != 'a' && id[19] != 'b' && id[19] != 'A' && id[19] != 'B') {
 		return "", errors.New("invalid token id")
 	}
@@ -418,7 +418,7 @@ func ownerTokenOpenAPIPaths(lang string) map[string]map[string]interface{} {
 		return i18n.Translate(lang, routeSummaryKey(method, "/api/"+apiVersion+path))
 	}
 	security := []map[string][]string{{"bearerAuth": {}}}
-	pathID := []map[string]interface{}{{"name": "id", "in": "path", "required": true, "schema": map[string]string{"type": "string", "format": "uuid"}}}
+	pathID := []map[string]interface{}{{"name": "token_id", "in": "path", "required": true, "schema": map[string]string{"type": "string", "format": "uuid"}}}
 	jsonBody := func(properties map[string]interface{}, required []string) map[string]interface{} {
 		schema := map[string]interface{}{"type": "object", "properties": properties}
 		if len(required) > 0 {
@@ -442,14 +442,14 @@ func ownerTokenOpenAPIPaths(lang string) map[string]map[string]interface{} {
 			"post":   map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/primary"), "operationId": "owner_token_issue", "responses": map[string]map[string]string{"201": {"description": text("response.created_primary_token")}, "409": {"description": text("error.primary_token_exists")}}},
 			"delete": map[string]interface{}{"summary": summary(http.MethodDelete, "/server/preferences/tokens/primary"), "operationId": "owner_token_revoke", "security": security, "requestBody": jsonBody(map[string]interface{}{"confirm": map[string]interface{}{"type": "string", "minLength": 4, "maxLength": 4}}, []string{"confirm"}), "responses": map[string]map[string]string{"200": {"description": text("response.revoked_primary_token")}, "400": {"description": text("error.confirmation_mismatch")}, "401": {"description": text("error.primary_bearer_required")}, "403": {"description": text("error.primary_token_required")}}},
 		},
-		"/server/preferences/tokens/primary/reveal": map[string]interface{}{"post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/primary/reveal"), "operationId": "owner_token_reveal", "security": security, "responses": response(text("response.primary_token_value"), ref("OwnerTokenPrimaryCredential"))}},
-		"/server/preferences/tokens/primary/rotate": map[string]interface{}{"post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/primary/rotate"), "operationId": "owner_token_rotate", "security": security, "responses": response(text("response.rotated_primary_token"), ref("OwnerTokenPrimaryCredential"))}},
-		"/server/preferences/tokens/{id}/reveal":    map[string]interface{}{"parameters": pathID, "post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/{id}/reveal"), "operationId": "linked_token_reveal", "security": security, "responses": response(text("response.linked_token_value"), ref("OwnerTokenWithCredential"))}},
-		"/server/preferences/tokens/{id}/rotate":    map[string]interface{}{"parameters": pathID, "post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/{id}/rotate"), "operationId": "linked_token_rotate", "security": security, "responses": response(text("response.rotated_linked_token"), ref("OwnerTokenWithCredential"))}},
-		"/server/preferences/tokens/{id}": map[string]interface{}{
+		"/server/preferences/tokens/primary/reveal":    map[string]interface{}{"post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/primary/reveal"), "operationId": "owner_token_reveal", "security": security, "responses": response(text("response.primary_token_value"), ref("OwnerTokenPrimaryCredential"))}},
+		"/server/preferences/tokens/primary/rotate":    map[string]interface{}{"post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/primary/rotate"), "operationId": "owner_token_rotate", "security": security, "responses": response(text("response.rotated_primary_token"), ref("OwnerTokenPrimaryCredential"))}},
+		"/server/preferences/tokens/{token_id}/reveal": map[string]interface{}{"parameters": pathID, "post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/{token_id}/reveal"), "operationId": "linked_token_reveal", "security": security, "responses": response(text("response.linked_token_value"), ref("OwnerTokenWithCredential"))}},
+		"/server/preferences/tokens/{token_id}/rotate": map[string]interface{}{"parameters": pathID, "post": map[string]interface{}{"summary": summary(http.MethodPost, "/server/preferences/tokens/{token_id}/rotate"), "operationId": "linked_token_rotate", "security": security, "responses": response(text("response.rotated_linked_token"), ref("OwnerTokenWithCredential"))}},
+		"/server/preferences/tokens/{token_id}": map[string]interface{}{
 			"parameters": pathID,
-			"patch":      map[string]interface{}{"summary": summary(http.MethodPatch, "/server/preferences/tokens/{id}"), "operationId": "linked_token_update", "security": security, "requestBody": jsonBody(map[string]interface{}{"name": name, "expires": expires, "expires_on": expiresOn}, nil), "responses": response(text("response.masked_token"), ref("OwnerToken"))},
-			"delete":     map[string]interface{}{"summary": summary(http.MethodDelete, "/server/preferences/tokens/{id}"), "operationId": "linked_token_revoke", "security": security, "responses": response(text("response.revoked_linked_token"), ref("OwnerTokenRevoked"))},
+			"patch":      map[string]interface{}{"summary": summary(http.MethodPatch, "/server/preferences/tokens/{token_id}"), "operationId": "linked_token_update", "security": security, "requestBody": jsonBody(map[string]interface{}{"name": name, "expires": expires, "expires_on": expiresOn}, nil), "responses": response(text("response.masked_token"), ref("OwnerToken"))},
+			"delete":     map[string]interface{}{"summary": summary(http.MethodDelete, "/server/preferences/tokens/{token_id}"), "operationId": "linked_token_revoke", "security": security, "responses": response(text("response.revoked_linked_token"), ref("OwnerTokenRevoked"))},
 		},
 	}
 }
@@ -566,14 +566,14 @@ func registerTokenRoutes(mux *RouteRegistry, service *owners.Service) {
 	}))
 	mux.HandleFunc("GET /api/"+apiVersion+"/server/preferences/tokens", linkedTokenAPI(service))
 	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens", linkedTokenAPI(service))
-	mux.HandleFunc("POST /server/preferences/tokens/{id}/reveal", tokenAction(service, linkedWebAction(service, "reveal")))
-	mux.HandleFunc("POST /server/preferences/tokens/{id}/rotate", tokenAction(service, linkedWebAction(service, "rotate")))
-	mux.HandleFunc("POST /server/preferences/tokens/{id}/revoke", tokenAction(service, linkedWebAction(service, "revoke")))
-	mux.HandleFunc("POST /server/preferences/tokens/{id}/update", tokenAction(service, linkedWebAction(service, "update")))
-	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/{id}/reveal", linkedTokenAPIAction(service, "reveal"))
-	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/{id}/rotate", linkedTokenAPIAction(service, "rotate"))
-	mux.HandleFunc("PATCH /api/"+apiVersion+"/server/preferences/tokens/{id}", linkedTokenAPIAction(service, "update"))
-	mux.HandleFunc("DELETE /api/"+apiVersion+"/server/preferences/tokens/{id}", linkedTokenAPIAction(service, "revoke"))
+	mux.HandleFunc("POST /server/preferences/tokens/{token_id}/reveal", tokenAction(service, linkedWebAction(service, "reveal")))
+	mux.HandleFunc("POST /server/preferences/tokens/{token_id}/rotate", tokenAction(service, linkedWebAction(service, "rotate")))
+	mux.HandleFunc("POST /server/preferences/tokens/{token_id}/revoke", tokenAction(service, linkedWebAction(service, "revoke")))
+	mux.HandleFunc("POST /server/preferences/tokens/{token_id}/update", tokenAction(service, linkedWebAction(service, "update")))
+	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/{token_id}/reveal", linkedTokenAPIAction(service, "reveal"))
+	mux.HandleFunc("POST /api/"+apiVersion+"/server/preferences/tokens/{token_id}/rotate", linkedTokenAPIAction(service, "rotate"))
+	mux.HandleFunc("PATCH /api/"+apiVersion+"/server/preferences/tokens/{token_id}", linkedTokenAPIAction(service, "update"))
+	mux.HandleFunc("DELETE /api/"+apiVersion+"/server/preferences/tokens/{token_id}", linkedTokenAPIAction(service, "revoke"))
 }
 
 func setTokenViewCookie(w http.ResponseWriter, r *http.Request, value string, service *owners.Service) {

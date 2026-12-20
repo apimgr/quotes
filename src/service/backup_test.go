@@ -192,7 +192,7 @@ func TestBackupDirectoryErrorIncludesContext(t *testing.T) {
 func TestDailyBackupCreatesCumulativeIncrementalFromPreviousFull(t *testing.T) {
 	dirs := configureBackupTestDirectories(t)
 	serverConfig := filepath.Join(dirs.Config, "server.yml")
-	dropInDir := filepath.Join(dirs.Config, "yaml.d")
+	dropInDir := filepath.Join(dirs.Config, "server.d")
 	if err := os.MkdirAll(dropInDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestDailyBackupCreatesCumulativeIncrementalFromPreviousFull(t *testing.T) {
 	if manifest.Type != "incremental" || manifest.BaseBackup != filepath.Base(first) || len(manifest.Files) != 1 || manifest.Files[0].Path != "server.yml" {
 		t.Fatalf("daily incremental manifest = %#v", manifest)
 	}
-	if len(manifest.Deleted) != 1 || manifest.Deleted[0] != "yaml.d/removed.yml" {
+	if len(manifest.Deleted) != 1 || manifest.Deleted[0] != "server.d/removed.yml" {
 		t.Fatalf("daily incremental deletions = %#v", manifest.Deleted)
 	}
 	if err := os.WriteFile(removedDropIn, []byte("server:\n  debug: stale\n"), 0600); err != nil {

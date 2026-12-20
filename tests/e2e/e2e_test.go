@@ -140,7 +140,7 @@ func TestMain(m *testing.M) {
 
 func writeE2EConfig(smtpPort int, operatorToken string) error {
 	const configDir = "/config/quotes"
-	if err := os.MkdirAll(filepath.Join(configDir, "yaml.d"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(configDir, "server.d"), 0700); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("{}\n"), 0600); err != nil {
@@ -150,46 +150,38 @@ func writeE2EConfig(smtpPort int, operatorToken string) error {
 	if err := os.WriteFile(filepath.Join(configDir, "secrets.yml"), []byte(secrets), 0600); err != nil {
 		return err
 	}
-	notifications := fmt.Sprintf(`server:
-  notifications:
-    email:
-      smtp:
-        host: 127.0.0.1
-        port: %d
-        tls: none
-      from:
-        email: noreply@quotes.test
+	notifications := fmt.Sprintf(`notify:
+  email:
+    smtp_host: 127.0.0.1
+    smtp_port: %d
+    smtp_tls: none
+    from_email: noreply@quotes.test
 `, smtpPort)
-	if err := os.WriteFile(filepath.Join(configDir, "yaml.d", "notifications.yml"), []byte(notifications), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(configDir, "server.d", "20-notify.yml"), []byte(notifications), 0600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(configDir, "yaml.d", "geoip.yml"), []byte("server:\n  geoip:\n    enabled: false\n"), 0600); err != nil {
-		return err
-	}
-	const securityConfig = `server:
-  rate_limit:
-    read:
-      requests: 100000
-      window: 60
-    write:
-      requests: 100000
-      window: 60
-    health:
-      requests: 100000
-      window: 60
-    strict:
-      requests: 100000
-      window: 900
-    auth_failures:
-      requests: 100000
-      window: 900
-    global_burst: 100000
+	const limitsConfig = `limit:
+  read:
+    requests: 100000
+    window: 60
+  write:
+    requests: 100000
+    window: 60
+  health:
+    requests: 100000
+    window: 60
+  strict:
+    requests: 100000
+    window: 900
+  auth_failures:
+    requests: 100000
+    window: 900
+  global_burst: 100000
 `
-	if err := os.WriteFile(filepath.Join(configDir, "yaml.d", "security.yml"), []byte(securityConfig), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(configDir, "server.d", "30-limits.yml"), []byte(limitsConfig), 0600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(configDir, "yaml.d", "contact.yml"), []byte(`server:
-  contact:
+	return os.WriteFile(filepath.Join(configDir, "server.d", "40-contact.yml"), []byte(`contact:
     security:
       email: security@quotes.test
     general:

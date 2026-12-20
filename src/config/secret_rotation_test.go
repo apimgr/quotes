@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +46,13 @@ func TestStageEncryptionKeyRotationReencryptsSecretsAndPromotesAtomically(t *tes
 	stagedDocument, err := readYAMLMapIfExists(staged)
 	if err != nil {
 		t.Fatal(err)
+	}
+	stagedContents, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(stagedContents), "security:\n") || !strings.Contains(string(stagedContents), "\nssl:\n") || strings.Contains(string(stagedContents), "\nserver:\n") {
+		t.Fatalf("staged secrets do not use canonical flat sections:\n%s", stagedContents)
 	}
 	rotatedValue := getYAMLPathValue(stagedDocument, []string{"server", "ssl", "letsencrypt", "dns_credentials", "CF_DNS_API_TOKEN"})
 	rotated, ok := rotatedValue.(string)

@@ -254,7 +254,7 @@ func normalizeSMTPSettings(cfg Config, logger LogFunc) Config {
 		cfg.SMTP.Port = "587"
 	}
 	if !validPort(cfg.SMTP.Port) {
-		logger("warn", "email.smtp_invalid_port", map[string]string{"key": "server.notifications.email.smtp.port", "default": "587"})
+		logger("warn", "email.smtp_invalid_port", map[string]string{"key": "notify.email.smtp_port", "default": "587"})
 		cfg.SMTP.Port = "587"
 	}
 	cfg.SMTP.TLS = strings.ToLower(strings.TrimSpace(cfg.SMTP.TLS))
@@ -262,7 +262,7 @@ func normalizeSMTPSettings(cfg Config, logger LogFunc) Config {
 		cfg.SMTP.TLS = "auto"
 	}
 	if !validTLSMode(cfg.SMTP.TLS) {
-		logger("warn", "email.smtp_invalid_tls", map[string]string{"key": "server.notifications.email.smtp.tls", "default": "auto"})
+		logger("warn", "email.smtp_invalid_tls", map[string]string{"key": "notify.email.smtp_tls", "default": "auto"})
 		cfg.SMTP.TLS = "auto"
 	}
 	return cfg

@@ -90,6 +90,75 @@ func TestLoadSecretsIncludesDatabaseAndCacheCredentials(t *testing.T) {
 	}
 }
 
+func TestLoadMovesOperatorSecretsOutOfConfigurationSources(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	values := []string{"smtp-secret", "database-secret", "cache-secret", "captcha-secret", "cve-secret", "backup-secret", "webhook-secret"}
+	content := "notify:\n  email:\n    smtp_password: " + values[0] + "\ndb:\n  password: " + values[1] + "\ncache:\n  password: " + values[2] + "\npage:\n  contact:\n    captcha_secret_key: " + values[3] + "\ndata:\n  cve:\n    api_key: " + values[4] + "\nbackup:\n  encryption:\n    password: " + values[5] + "\ncontact:\n  admin:\n    webhooks_telegram: https://hooks.example.test/private\n    webhooks_telegram_secret: " + values[6] + "\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range values {
+		if strings.Contains(string(updated), value) {
+			t.Errorf("secret remains in server.yml: %s", value)
+		}
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range values {
+		if !strings.Contains(string(backup), value) {
+			t.Errorf("backup omitted migrated secret: %s", value)
+		}
+	}
+	secrets, err := os.ReadFile(filepath.Join(directory, "secrets.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range values[:5] {
+		if !strings.Contains(string(secrets), value) {
+			t.Errorf("secrets.yml omitted migrated value: %s", value)
+		}
+	}
+	if strings.Contains(string(secrets), values[5]) || !strings.Contains(string(secrets), "enc:v1:") {
+		t.Error("backup password was not encrypted in secrets.yml")
+	}
+	if !strings.Contains(string(secrets), values[6]) {
+		t.Error("webhook secret was not migrated to secrets.yml")
+	}
+}
+
+func TestLoadCanonicalFlatSecretsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.yml")
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	content := "server:\n  token: operator-token\nsecurity:\n  encryption_key: " + key + "\n  encryption_key_version: 1\ndb:\n  token: database-token\ncache:\n  password: cache-password\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	if err := loadSecrets(cfg, path); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Database.Token != "database-token" || cfg.Server.Cache.Password != "cache-password" || cfg.Server.Security.EncryptionKey != key {
+		t.Fatalf("canonical secrets did not load: database=%q cache=%q security=%#v", cfg.Server.Database.Token, cfg.Server.Cache.Password, cfg.Server.Security)
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored), "security:") || !strings.Contains(string(stored), "db:") || strings.Contains(string(stored), "database:") || strings.Contains(string(stored), "server:\n  security:") {
+		t.Fatalf("secrets were not persisted in canonical flat sections: %s", stored)
+	}
+}
+
 func TestLoadSecretsIncludesOptionalSecretAreas(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.yml")
 	encryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
@@ -152,12 +221,13 @@ func TestLoadMigratesDNSCredentialsIntoEncryptedSecrets(t *testing.T) {
 	if err != nil || decrypted != "dns-input-secret" {
 		t.Fatalf("decrypt persisted DNS credential = %q, %v", decrypted, err)
 	}
-	for _, filename := range []string{path, path + ".bak"} {
-		if data, err := os.ReadFile(filename); err == nil && strings.Contains(string(data), "dns-input-secret") {
-			t.Errorf("plaintext DNS credential remains in %s", filepath.Base(filename))
-		}
+	if data, err := os.ReadFile(path); err != nil || strings.Contains(string(data), "dns-input-secret") {
+		t.Errorf("plaintext DNS credential remains in server.yml: %v", err)
 	}
-	dropins, err := filepath.Glob(filepath.Join(directory, "yaml.d", "*.yml"))
+	if data, err := os.ReadFile(path + ".bak"); err != nil || !strings.Contains(string(data), "dns-input-secret") {
+		t.Errorf("server.yml.bak did not preserve the pre-removal configuration: %v", err)
+	}
+	dropins, err := filepath.Glob(filepath.Join(directory, "server.d", "*.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +326,13 @@ func TestLoadMigratesServerSecretsBeforeGeneratingDefaults(t *testing.T) {
 	}
 	if strings.Contains(string(serverConfig), "preserved-operator-token") || strings.Contains(string(serverConfig), key) {
 		t.Fatal("migrated secret remained in server.yml")
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(backup), "preserved-operator-token") || !strings.Contains(string(backup), key) {
+		t.Fatalf("migration backup did not preserve pre-removal secrets: %q", backup)
 	}
 }
 
@@ -387,7 +464,7 @@ func TestLLMSConfigLoadsFromWebAreaAndSerializes(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("{}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dropIns := filepath.Join(dir, "yaml.d")
+	dropIns := filepath.Join(dir, "server.d")
 	if err := os.Mkdir(dropIns, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +512,7 @@ func TestServerLanguageConfigurationTracksExplicitDropInValue(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.content != "" {
-				dropInDirectory := filepath.Join(directory, "yaml.d")
+				dropInDirectory := filepath.Join(directory, "server.d")
 				if err := os.Mkdir(dropInDirectory, 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -527,12 +604,105 @@ func TestSetModeAndUpdateBranchPersistCanonicalFields(t *testing.T) {
 	if !strings.Contains(string(data), "mode: development") {
 		t.Fatalf("node setting missing: %s", data)
 	}
-	maintenance, err := os.ReadFile(filepath.Join(filepath.Dir(path), "yaml.d", "maintenance.yml"))
+	maintenance, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(maintenance), "branch: devel") {
 		t.Fatalf("maintenance setting missing: %s", maintenance)
+	}
+}
+
+func TestSetUpdateBranchWritesSupplyingDropInAndPreservesOtherText(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	if err := os.WriteFile(path, []byte("# Base comment\nserver:\n  port: '8123'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dropInDirectory := filepath.Join(directory, "server.d")
+	if err := os.Mkdir(dropInDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dropIn := filepath.Join(dropInDirectory, "20-update.yml")
+	original := "# Operator comment\nupdate:\n  branch: stable # release channel\nserver:\n  mode: production\n"
+	if err := os.WriteFile(dropIn, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetUpdateBranch(path, "beta"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(dropIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), "# Operator comment") || !strings.Contains(string(updated), "# release channel") || !strings.Contains(string(updated), "mode: production") || !strings.Contains(string(updated), "branch: beta") {
+		t.Fatalf("drop-in text was not preserved during update: %s", updated)
+	}
+	if string(base) != "# Base comment\nserver:\n  port: '8123'\n" {
+		t.Fatalf("base config changed: %s", base)
+	}
+}
+
+func TestLoadCanonicalTopLevelSections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yml")
+	content := "server:\n  port: '8123'\nweb:\n  cors: https://example.test\ni18n:\n  default_language: fr\ndb:\n  driver: postgres\n  host: db.example.test\ntor:\n  enabled: true\nssl:\n  enabled: true\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Port != "8123" || cfg.Web.Security.CORS != "https://example.test" || cfg.Server.I18N.DefaultLanguage != "fr" || !cfg.Server.I18N.DefaultLanguageConfigured || cfg.Server.Database.Driver != "postgres" || cfg.Server.Database.Host != "db.example.test" || !cfg.Server.Tor.Enabled || !cfg.Server.SSL.Enabled {
+		t.Fatalf("canonical top-level settings did not map to runtime config: %#v", cfg)
+	}
+}
+
+func TestLoadCanonicalizesAndValidatesServerBaseURL(t *testing.T) {
+	for input, want := range map[string]string{"/": "/", "": "/", "//quotes//api/": "/quotes/api", "/../escape": "/", "/Bad": "/"} {
+		path := filepath.Join(t.TempDir(), "server.yml")
+		content := "server:\n  baseurl: " + strconv.Quote(input) + "\n"
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Server.BaseURL != want {
+			t.Errorf("baseurl %q = %q, want %q", input, cfg.Server.BaseURL, want)
+		}
+	}
+}
+
+func TestLoadAppliesDropInsDeeplyThenSecrets(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yml")
+	if err := os.WriteFile(path, []byte("server:\n  privacy:\n    data:\n      sold: false\n    consent:\n      message: base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dropIns := filepath.Join(directory, "server.d")
+	if err := os.Mkdir(dropIns, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"10-a.yml": "server:\n  privacy:\n    data:\n      sold: true\n    consent:\n      show_until_acknowledged: true\n", "20-b.yaml": "server:\n  privacy:\n    consent:\n      message: override\n"} {
+		if err := os.WriteFile(filepath.Join(dropIns, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(directory, "secrets.yml"), []byte("server:\n  token: secret-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.Privacy.Data.Sold || !cfg.Server.Privacy.Consent.ShowUntilAcknowledged || cfg.Server.Privacy.Consent.Message != "override" || cfg.Server.Token != "secret-token" {
+		t.Fatalf("layer merge result = privacy %#v token=%q", cfg.Server.Privacy, cfg.Server.Token)
 	}
 }
 
@@ -622,41 +792,39 @@ func TestSeedFirstRunWritesNodeAndOptionalBrandingConfigOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seeded Config
-	if err := yaml.Unmarshal(data, &seeded); err != nil {
+	seeded := DefaultConfig()
+	if err := decodeConfigYAML(serverPath, data, seeded); err != nil {
 		t.Fatal(err)
 	}
-	if seeded.Server.Port != "" || seeded.Server.Address != "::" || seeded.Server.Database.Driver != "libsql" || seeded.Server.Database.URL != "" || seeded.Server.Cache.Type != "valkey" || seeded.Server.Cache.URL != "valkey://cache.example.test:6379/0" {
+	if seeded.Server.Port != "" || seeded.Server.Address != "::" || seeded.Server.Database.Driver != "libsql" || seeded.Server.Database.URL == "libsql://db.example.test?authToken=token" || seeded.Server.Cache.Type != "valkey" || seeded.Server.Cache.URL != "valkey://cache.example.test:6379/0" {
 		t.Fatalf("first-run server settings were not seeded: %#v", seeded.Server)
 	}
-	secrets, err := readYAMLMapIfExists(filepath.Join(directory, "secrets.yml"))
+	secretBytes, err := os.ReadFile(filepath.Join(directory, "secrets.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if databaseURL, ok := getYAMLPathValue(secrets, []string{"server", "database", "url"}).(string); !ok || databaseURL != "libsql://db.example.test?authToken=token" {
+	var secrets map[string]interface{}
+	if err := yaml.Unmarshal(secretBytes, &secrets); err != nil {
+		t.Fatal(err)
+	}
+	if databaseURL, ok := getYAMLPathValue(secrets, []string{"db", "url"}).(string); !ok || databaseURL != "libsql://db.example.test?authToken=token" {
 		t.Fatal("credential-bearing database URL was not stored in secrets.yml")
 	}
-	if _, exists := getYAMLPathValue(secrets, []string{"server", "cache", "url"}).(string); exists {
+	if _, exists := getYAMLPathValue(secrets, []string{"cache", "url"}).(string); exists {
 		t.Fatal("credential-free cache URL was incorrectly stored in secrets.yml")
 	}
-	brandingPath := filepath.Join(directory, "yaml.d", "branding.yml")
-	brandingData, err := os.ReadFile(brandingPath)
+	branding, err := Load(serverPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var branding struct {
-		Server struct {
-			Branding BrandingConfig `yaml:"branding"`
-		} `yaml:"server"`
-	}
-	if err := yaml.Unmarshal(brandingData, &branding); err != nil {
-		t.Fatal(err)
+	if branding.Server.Database.URL != "libsql://db.example.test?authToken=token" {
+		t.Fatal("credential-bearing database URL was not loaded from secrets.yml")
 	}
 	if branding.Server.Branding.Title != "Example Quotes" || branding.Server.Branding.Tagline != "A first-run tagline" || branding.Server.Branding.Description != "A first-run tagline" {
 		t.Fatalf("first-run branding was not seeded: %#v", branding.Server.Branding)
 	}
-	if got := fileMode(t, brandingPath); got != 0600 {
-		t.Fatalf("branding file mode = %04o, want 0600", got)
+	if _, err := os.Stat(filepath.Join(directory, "server.d")); !os.IsNotExist(err) {
+		t.Fatalf("first-run seeding created server.d: %v", err)
 	}
 
 	t.Setenv("PORT", "9999")
@@ -676,7 +844,7 @@ func TestSeedFirstRunWritesNodeAndOptionalBrandingConfigOnce(t *testing.T) {
 func TestLoadAppliesOrderedPrivateDropIns(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "server.yml")
-	dropIns := filepath.Join(directory, "yaml.d")
+	dropIns := filepath.Join(directory, "server.d")
 	if err := os.Mkdir(dropIns, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +866,7 @@ func TestLoadAppliesOrderedPrivateDropIns(t *testing.T) {
 		t.Fatalf("drop-in configuration = port %q, i2p enabled %t, privacy %#v", cfg.Server.Port, cfg.Server.I2P.Enabled, cfg.Server.Privacy)
 	}
 	if got := fileMode(t, dropIns); got != 0700 {
-		t.Fatalf("yaml.d mode = %04o, want 0700", got)
+		t.Fatalf("server.d mode = %04o, want 0700", got)
 	}
 	if got := fileMode(t, filepath.Join(dropIns, "20-server.yml")); got != 0600 {
 		t.Fatalf("drop-in mode = %04o, want 0600", got)
@@ -738,6 +906,55 @@ func TestSaveMetricsTokensUpdatesOnlyTheSecretsDocument(t *testing.T) {
 	}
 	if err := SaveMetricsTokens(malformed, tokens); err == nil {
 		t.Fatal("malformed secrets YAML was accepted")
+	}
+}
+
+func TestSeedFirstRunSeparateDatabaseAndCacheVariables(t *testing.T) {
+	directory := t.TempDir()
+	serverPath := filepath.Join(directory, "server.yml")
+	for name, value := range map[string]string{
+		"DATABASE_URL": "", "DATABASE_DRIVER": "", "DB_TYPE": "postgres", "DB_HOST": "db.example.test",
+		"DB_PORT": "5432", "DB_NAME": "quotes", "DB_USER": "quotes_user", "DB_PASSWORD": "database-secret", "DB_TOKEN": "",
+		"CACHE_URL": "", "CACHE_TYPE": "redis", "CACHE_HOST": "cache.example.test", "CACHE_PORT": "6380",
+		"CACHE_DB": "2", "CACHE_USER": "cache_user", "CACHE_PASSWORD": "cache-secret", "I2P_ENABLED": "true",
+		"SMTP_HOST": "mail.example.test", "SMTP_PORT": "2525", "SMTP_USERNAME": "mailer", "SMTP_TLS": "starttls",
+		"SMTP_PASSWORD": "smtp-secret", "SMTP_FROM_NAME": "Quotes Mailer", "SMTP_FROM_EMAIL": "quotes@example.test",
+	} {
+		t.Setenv(name, value)
+	}
+	if err := SeedFirstRun(serverPath); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(serverPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded := DefaultConfig()
+	if err := decodeConfigYAML(serverPath, content, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if seeded.Server.Database.Driver != "postgres" || seeded.Server.Database.Host != "db.example.test" || seeded.Server.Database.Port != "5432" || seeded.Server.Database.Name != "quotes" || seeded.Server.Database.Username != "quotes_user" || seeded.Server.Database.Password != "" {
+		t.Fatalf("database settings were not seeded safely: %#v", seeded.Server.Database)
+	}
+	if seeded.Server.Cache.Type != "redis" || seeded.Server.Cache.Host != "cache.example.test" || seeded.Server.Cache.Port != 6380 || seeded.Server.Cache.DB != 2 || seeded.Server.Cache.Username != "cache_user" || seeded.Server.Cache.Password != "" {
+		t.Fatalf("cache settings were not seeded safely: %#v", seeded.Server.Cache)
+	}
+	if !seeded.Server.I2P.Enabled || seeded.Server.Notifications.Email.SMTP.Host != "mail.example.test" || seeded.Server.Notifications.Email.SMTP.Port != "2525" || seeded.Server.Notifications.Email.SMTP.Username != "mailer" || seeded.Server.Notifications.Email.SMTP.TLS != "starttls" || seeded.Server.Notifications.Email.SMTP.Password != "" || seeded.Server.Notifications.Email.From.Name != "Quotes Mailer" || seeded.Server.Notifications.Email.From.Email != "quotes@example.test" {
+		t.Fatalf("notification and overlay settings were not seeded safely: i2p=%#v email=%#v", seeded.Server.I2P, seeded.Server.Notifications.Email)
+	}
+	secretBytes, err := os.ReadFile(filepath.Join(directory, "secrets.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secrets map[string]interface{}
+	if err := yaml.Unmarshal(secretBytes, &secrets); err != nil {
+		t.Fatal(err)
+	}
+	if getYAMLPathValue(secrets, []string{"db", "password"}) != "database-secret" || getYAMLPathValue(secrets, []string{"cache", "password"}) != "cache-secret" {
+		t.Fatal("database and cache passwords were not stored in secrets.yml")
+	}
+	if getYAMLPathValue(secrets, []string{"notify", "email", "smtp_password"}) != "smtp-secret" || strings.Contains(string(content), "smtp-secret") {
+		t.Fatal("SMTP password was not stored only in secrets.yml")
 	}
 }
 

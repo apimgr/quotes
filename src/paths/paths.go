@@ -2,16 +2,28 @@ package paths
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode"
+)
+
+var (
+	ErrPathTraversal = errors.New("path traversal attempt detected")
+	ErrInvalidPath   = errors.New("invalid path characters")
+	ErrPathTooLong   = errors.New("path exceeds maximum length")
+
+	validPathSegment = regexp.MustCompile(`^[a-z0-9_-]+$`)
+	validFileSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
 const (
@@ -165,6 +177,99 @@ func SafeDirPath(input string) (string, error) {
 		}
 	}
 	return filepath.Clean(input), nil
+}
+
+func normalizePath(input string) string {
+	if input == "" {
+		return ""
+	}
+	for _, segment := range strings.Split(input, "/") {
+		if segment == ".." {
+			return ""
+		}
+	}
+	cleaned := strings.Trim(path.Clean(input), "/")
+	if strings.Contains(cleaned, "..") {
+		return ""
+	}
+	return cleaned
+}
+
+func validatePathSegment(segment string) error {
+	if len(segment) > 64 {
+		return ErrPathTooLong
+	}
+	if segment == "." || segment == ".." || strings.Contains(segment, "..") {
+		return ErrPathTraversal
+	}
+	if !validPathSegment.MatchString(segment) {
+		return ErrInvalidPath
+	}
+	return nil
+}
+
+func validatePath(value string) error {
+	if len(value) > 2048 {
+		return ErrPathTooLong
+	}
+	if strings.Contains(value, "..") {
+		return ErrPathTraversal
+	}
+	for _, segment := range strings.Split(strings.Trim(value, "/"), "/") {
+		if segment == "" {
+			continue
+		}
+		if err := validatePathSegment(segment); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func SafePath(input string) (string, error) {
+	if err := validatePath(input); err != nil {
+		return "", err
+	}
+	return normalizePath(input), nil
+}
+
+func SafeResourcePath(input string) (string, error) {
+	if len(input) > 2048 || strings.Contains(input, "\\") {
+		return "", ErrPathTraversal
+	}
+	var segments []string
+	for _, segment := range strings.Split(strings.Trim(input, "/"), "/") {
+		if segment == "" {
+			continue
+		}
+		if len(segment) > 255 || !validFileSegment.MatchString(segment) {
+			return "", ErrInvalidPath
+		}
+		segments = append(segments, segment)
+	}
+	if len(segments) == 0 {
+		return "", ErrInvalidPath
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+func SafeFilePath(baseDirectory, userPath string) (string, error) {
+	safe, err := SafeResourcePath(userPath)
+	if err != nil {
+		return "", err
+	}
+	fullPath, err := filepath.Abs(filepath.Join(baseDirectory, safe))
+	if err != nil {
+		return "", err
+	}
+	absBase, err := filepath.Abs(baseDirectory)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(fullPath, absBase+string(filepath.Separator)) && fullPath != absBase {
+		return "", ErrPathTraversal
+	}
+	return fullPath, nil
 }
 
 func probeWritableDirectory(directory string) bool {

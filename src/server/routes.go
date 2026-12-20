@@ -314,6 +314,29 @@ type dpoRouteResponse struct {
 	PrivacyURL string `json:"privacy_url"`
 }
 
+type homepageActionRouteData struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	URL     string `json:"url"`
+	Primary bool   `json:"primary"`
+}
+
+type homepageStatRouteData struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+type homepageRouteResponse struct {
+	Title         string                    `json:"title"`
+	Description   string                    `json:"description"`
+	Badge         map[string]string         `json:"badge"`
+	LeadComponent *string                   `json:"lead_component"`
+	Actions       []homepageActionRouteData `json:"actions"`
+	Stats         []homepageStatRouteData   `json:"stats"`
+	Sections      []map[string]interface{}  `json:"sections"`
+}
+
 type securityContactRouteData struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
@@ -534,15 +557,15 @@ func routeDefinition(method, path string) Route {
 		condition = "server.healthz.root.enabled"
 	}
 	if strings.HasPrefix(path, "/server/contact") || strings.HasPrefix(path, "/api/{api_version}/server/contact") || strings.HasPrefix(path, "/server/security/report/") {
-		condition = "server.contact.enabled"
+		condition = "contact.enabled"
 	}
 	if isDebugPath(path) {
 		condition = "debug.enabled"
 	}
 	if isMetricsPath(path) {
-		condition = "server.metrics.enabled"
+		condition = "metrics.enabled"
 		if strings.HasPrefix(path, "/metrics") {
-			condition = "server.metrics.root.enabled"
+			condition = "metrics.root.enabled"
 		}
 	}
 	internal := isMetricsPath(path) || isDebugPath(path) || isTorControlPath(path)
@@ -619,7 +642,7 @@ func routeRequestModel(method, path string) any {
 		return formRouteRequest{}
 	case strings.Contains(path, "/server/preferences/tokens") && strings.HasPrefix(path, "/api/"):
 		return nil
-	case strings.HasSuffix(path, "/server/preferences/tokens/{id}") && method == http.MethodPatch:
+	case strings.HasSuffix(path, "/server/preferences/tokens/{token_id}") && method == http.MethodPatch:
 		return linkedTokenUpdateRequest{}
 	case strings.HasSuffix(path, "/server/preferences/tokens/primary") && method == http.MethodDelete:
 		return tokenRevokeRequest{}
@@ -639,6 +662,8 @@ func routeResponseModel(method, path string) any {
 		return nil
 	}
 	switch {
+	case path == "/api/{api_version}/homepage":
+		return homepageRouteResponse{}
 	case isReportsPath(path):
 		return reportRouteResponse{}
 	case path == "/api/{api_version}":
@@ -720,14 +745,14 @@ func tokenResponseModel(method, path string) any {
 		return tokenCredentialRouteResponse{}
 	case strings.Contains(path, "/preferences/tokens/primary/"):
 		return tokenCredentialRouteResponse{}
-	case strings.HasSuffix(path, "/preferences/tokens/{id}/reveal") || strings.HasSuffix(path, "/preferences/tokens/{id}/rotate"):
+	case strings.HasSuffix(path, "/preferences/tokens/{token_id}/reveal") || strings.HasSuffix(path, "/preferences/tokens/{token_id}/rotate"):
 		return linkedTokenRouteResponse{}
-	case strings.HasSuffix(path, "/preferences/tokens/{id}") && strings.HasPrefix(path, "/api/"):
+	case strings.HasSuffix(path, "/preferences/tokens/{token_id}") && strings.HasPrefix(path, "/api/"):
 		if method == http.MethodDelete {
 			return tokenRevokedRouteResponse{}
 		}
 		return linkedTokenRouteResponse{}
-	case strings.Contains(path, "/preferences/tokens/{id}/"):
+	case strings.Contains(path, "/preferences/tokens/{token_id}/"):
 		if strings.HasSuffix(path, "/revoke") {
 			return tokenRevokedRouteResponse{}
 		}

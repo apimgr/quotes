@@ -61,9 +61,10 @@ func ParseMode(s string) (Mode, error) {
 	}
 }
 
-// IsDevelopment returns true if the current mode is Development
+// IsDevelopment reports development behavior, which also applies in debug mode.
 func IsDevelopment() bool {
-	return Get() == Development
+	appMode := Get()
+	return appMode == Development || appMode == Debug
 }
 
 func IsDebug() bool { return Get() == Debug }
@@ -173,12 +174,12 @@ func GetLogLevel() string {
 
 // ShouldCacheTemplates returns true if templates should be cached
 func ShouldCacheTemplates() bool {
-	return IsProduction()
+	return !IsDevelopment()
 }
 
 // ShouldCacheStaticFiles returns true if static files should be cached
 func ShouldCacheStaticFiles() bool {
-	return IsProduction()
+	return !IsDevelopment()
 }
 
 // ShouldEnableAutoReload returns true if auto-reload should be enabled
@@ -192,4 +193,15 @@ func ShouldEnableProfiling() bool { return IsDebugEnabled() }
 // String returns the string representation of the Mode
 func (m Mode) String() string {
 	return string(m)
+}
+
+// GetAppModeString returns the configured mode with its active debug flag.
+func GetAppModeString() string {
+	modeMutex.RLock()
+	defer modeMutex.RUnlock()
+	value := currentMode.String()
+	if debugEnabled {
+		value += " [debugging]"
+	}
+	return value
 }

@@ -27,7 +27,7 @@ func StageEncryptionKeyRotation(path string, currentKey, nextKey []byte) error {
 	}
 	setYAMLPathOverride(document, []string{"server", "security", "encryption_key"}, base64.StdEncoding.EncodeToString(nextKey))
 	setYAMLPathOverride(document, []string{"server", "security", "encryption_key_version"}, 1)
-	content, err := yaml.Marshal(document)
+	content, err := yaml.Marshal(canonicalSecretsDocument(document))
 	if err != nil {
 		return fmt.Errorf("encode staged secrets: %w", err)
 	}

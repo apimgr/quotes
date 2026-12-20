@@ -410,8 +410,9 @@ func TestHelpAPIIncludesOverlayRuntimeState(t *testing.T) {
 func TestHealthTextIncludesOverlayAddresses(t *testing.T) {
 	response := httptest.NewRecorder()
 	writeFrontendHealthText(response, httptest.NewRequest(http.MethodGet, "http://quotes.example/server/healthz", nil), healthResponse{
-		Project: healthProject{Name: "Quotes", Tagline: "Tagline"},
-		Status:  "healthy",
+		Project:         healthProject{Name: "Quotes", Tagline: "Tagline"},
+		Status:          "healthy",
+		DegradedReasons: []string{"config_migration_failed"},
 		Features: healthFeatures{
 			Tor: healthOverlay{Enabled: true, Running: true, State: "healthy", Status: "connected", Hostname: "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.onion"},
 			I2P: healthOverlay{Enabled: true, Running: true, State: "healthy", Status: "healthy", Hostname: "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.b32.i2p", Provider: "i2pd"},
@@ -422,6 +423,8 @@ func TestHealthTextIncludesOverlayAddresses(t *testing.T) {
 		"http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.onion",
 		"I2P Eepsite: Running (i2pd)",
 		"http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.b32.i2p",
+		"Degraded reasons",
+		"A legacy configuration value could not be migrated",
 	} {
 		if !strings.Contains(response.Body.String(), expected) {
 			t.Errorf("health text missing %q", expected)
