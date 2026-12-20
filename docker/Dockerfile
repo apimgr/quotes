@@ -24,7 +24,8 @@ ARG COMMIT_ID=unknown
 ARG OFFICIAL_SITE=
 ARG LICENSE=MIT
 
-RUN apk add --no-cache git curl bash tini tor i2pd tzdata ca-certificates
+RUN apk upgrade --no-cache && \
+    apk add --no-cache git curl bash tini tor i2pd tzdata ca-certificates
 COPY --from=builder /app/binary/quotes /usr/local/bin/quotes
 COPY docker/rootfs/ /
 COPY docker/Dockerfile /root/Dockerfile
