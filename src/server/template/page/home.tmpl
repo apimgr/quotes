@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><h1 class="page-title">{{t .lang "home.title"}}</h1><p class="page-lead">{{t .lang "home.lead"}}</p><p>{{t .lang "home.collections"}}</p></header>
+<header class="page-header page-header--hero text-center stack"><h1 class="page-title">{{.homepage.Title}}</h1><p class="page-lead">{{.homepage.Description}}</p></header>
       <section class="section-card stack" aria-labelledby="quote-filters-heading"><h2 id="quote-filters-heading">{{t .lang "home.find_quote"}}</h2>
         <nav aria-label="{{t .lang "home.quote_actions"}}"><a href="/random?category={{urlquery .category}}">{{if .category}}{{tf .lang "home.random_category" "category" (t .lang (printf "category.%s" .category))}}{{else}}{{t .lang "home.random_any"}}{{end}}</a></nav>
         <form class="stack" method="get" action="/">

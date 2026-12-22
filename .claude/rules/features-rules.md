@@ -3,29 +3,28 @@
 ⚠️ **These rules are NON-NEGOTIABLE. Violations are bugs.** ⚠️
 
 ## CRITICAL - NEVER DO
-- Never deliver notification or email content containing secrets or unsanitized user input.
-- Never run scheduled work without bounded execution, observable status, and safe shutdown behavior.
-- Never enable GeoIP, metrics, backup, or update behavior beyond its configured scope.
+- Never deliver secrets or unsanitized user input in notifications or email.
+- Never use external cron; scheduled work is internal, bounded, observable, and safely stopped.
+- Never expose metrics publicly or apply unverified updates or backups.
 
 ## CRITICAL - ALWAYS DO
-- Follow the specified notification-channel configuration and delivery results.
-- Make scheduled tasks safe, bounded, and reportable.
-- Protect metrics, backups, and update artifacts according to the relevant feature rules.
-- Preserve backup integrity and verify updates before applying them.
+- Follow SMTP auto-detection and documented notification transport behavior; undeclared webhook transports are ignored with the specified warning.
+- Implement scheduler, GeoIP, internal metrics, encrypted backup/restore, and update behavior to their PART contracts and exact defaults.
+- Verify integrity and signatures/checksums before applying artifacts; retain specified failure behavior and status reporting.
 
 ## KEY DECISIONS (pre-answered)
 | Question | Answer | Spec Reference |
 |---|---|---|
-| Are optional feature integrations implicitly enabled? | No; use the specified configuration defaults. | PART 17–22 |
-| Can an unverified update be applied? | No. | PART 22 |
+| Are scheduled tasks external? | No; use the built-in scheduler. | PART 18 |
+| Are metrics public? | No; internal endpoints require their defined protections. | PART 20 |
 
 ## TERMINOLOGY
 | Term | Meaning |
 |---|---|
-| Feature integration | An optional subsystem controlled by its documented settings. | PART 17–22 |
+| Feature integration | A configured subsystem governed by its own PART contract. | PART 17–22 |
 
 ## QUICK REFERENCE
-Keep feature behavior configured, bounded, observable, verified, and safe under failure.
+Use internal scheduling, exact feature defaults, safe delivery, and verified artifacts.
 
 ---
 For complete details, see AI.md PART 17–22

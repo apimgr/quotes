@@ -5,28 +5,28 @@
 ## CRITICAL - NEVER DO
 - Never leak internal errors, credentials, personal data, or cryptographic material.
 - Never use unbounded request bodies, unsafe SQL construction, or unvalidated external input.
-- Never enable an overlay service or privileged operation without its documented controls.
+- Never enable I2P outside an application container by default; never disable required Tor behavior or bypass its documented controls.
 
 ## CRITICAL - ALWAYS DO
 - Return the required status, response envelope, cache behavior, and safe client-facing error.
-- Use database transactions and migrations according to the persistence rules.
-- Apply security headers, structured logging, secret redaction, and rate limiting as specified.
-- Treat Tor and I2P as optional, explicitly configured integrations with safe failure behavior.
+- Use parameterized queries, transactions, idempotent startup schema setup, and the specified connection limits.
+- Apply security headers, structured logging, secret redaction, audit events, rate limits, and credential protections.
+- Apply GeoIP as a risk signal under its specified privacy and failure rules; expose internal metrics only through their configured protections.
+- Follow PART 31: Tor is enabled by default and requires the Tor binary; I2P defaults off outside an application container.
 
 ## KEY DECISIONS (pre-answered)
 | Question | Answer | Spec Reference |
 |---|---|---|
 | May internal errors reach clients? | No; log safely and return a sanitized response. | PART 9, 11 |
-| Are overlay networks enabled by default? | No; follow the explicit configuration rules. | PART 31 |
+| Are Tor and I2P defaults the same? | No; follow each service's separate defaults and controls. | PART 31 |
 
 ## TERMINOLOGY
 | Term | Meaning |
 |---|---|
-| Cache | Bounded, expiring storage governed by configured policy. | PART 9 |
-| Secret | Any credential or key that must be redacted from output. | PART 11 |
+| Secret | A credential or key that must be redacted from output. | PART 11 |
 
 ## QUICK REFERENCE
-Validate inputs, use safe persistence, sanitize errors and logs, and keep optional integrations opt-in.
+Validate inputs, persist safely, sanitize errors and logs, and follow each integration's own defaults.
 
 ---
 For complete details, see AI.md PART 9, 10, 11, 31

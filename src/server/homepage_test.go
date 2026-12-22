@@ -22,7 +22,7 @@ func TestHomepageAPIUsesLocalizedFallbackContract(t *testing.T) {
 			Title         string                    `json:"title"`
 			Description   string                    `json:"description"`
 			Badge         interface{}               `json:"badge"`
-			LeadComponent interface{}               `json:"lead_component"`
+			LeadComponent *string                   `json:"lead_component"`
 			Actions       []homepageActionRouteData `json:"actions"`
 			Stats         []homepageStatRouteData   `json:"stats"`
 			Sections      []interface{}             `json:"sections"`
@@ -31,8 +31,28 @@ func TestHomepageAPIUsesLocalizedFallbackContract(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusOK || !body.OK || body.Data.Title != "quotes" || body.Data.Description == "" || body.Data.Badge != nil || body.Data.LeadComponent != nil || len(body.Data.Actions) != 0 || len(body.Data.Stats) != 0 || len(body.Data.Sections) != 0 {
+	if response.Code != http.StatusOK || !body.OK || body.Data.Title != "Buscar una cita" || body.Data.Description == "" || body.Data.Badge != nil || body.Data.LeadComponent == nil || *body.Data.LeadComponent != "quote-browser" || len(body.Data.Actions) != 0 || len(body.Data.Stats) != 0 || len(body.Data.Sections) != 0 {
 		t.Fatalf("homepage response = %#v, status %d", body, response.Code)
+	}
+}
+
+func TestLinkedTokenOpenAPIUsesTemplatePathParameter(t *testing.T) {
+	paths := ownerTokenOpenAPIPaths("en")
+	for _, path := range []string{
+		"/server/preferences/tokens/{token_id}",
+		"/server/preferences/tokens/{token_id}/rotate",
+		"/server/preferences/tokens/{token_id}/reveal",
+	} {
+		if _, ok := paths[path]; !ok {
+			t.Errorf("OpenAPI path %q is missing", path)
+		}
+	}
+	if _, ok := paths["/server/preferences/tokens/{id}"]; ok {
+		t.Fatal("OpenAPI exposes a project placeholder that conflicts with AI.md")
+	}
+	parameter := paths["/server/preferences/tokens/{token_id}"]["parameters"].([]map[string]interface{})
+	if len(parameter) != 1 || parameter[0]["name"] != "token_id" {
+		t.Fatalf("OpenAPI path parameter = %#v", parameter)
 	}
 }
 

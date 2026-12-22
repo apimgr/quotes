@@ -3,29 +3,29 @@
 ⚠️ **These rules are NON-NEGOTIABLE. Violations are bugs.** ⚠️
 
 ## CRITICAL - NEVER DO
-- Never make invalid configuration booleans stop server startup when the spec requires defaulting.
-- Never expose secrets through configuration output, diagnostics, or logs.
-- Never silently invent configuration keys or precedence.
+- Never expose secrets through configuration output, diagnostics, logs, or examples.
+- Never invent configuration keys or precedence; use the exact documented names and file-only reload model.
+- Never let debug mode bypass operator authentication or mount debug routes in another mode.
 
 ## CRITICAL - ALWAYS DO
-- Use the shared boolean parsers: configuration input uses `ParseBoolOrDefault`; request input uses `ParseBool` and validation errors.
-- Apply the specified configuration precedence and safe defaults.
-- Keep debug routes absent unless debug is enabled, and require the operator token on every debug route.
+- Apply CLI > environment > file > defaults where the setting permits those sources; `server.yml`, `server.d/`, and `secrets.yml` remain the operator configuration surfaces.
+- Use shared boolean parsing: configuration input defaults safely with one warning; request input is validated and errors.
+- Keep paths, privileged ports, escalation, runtime modes, allowlists, blocklists, and route mount conditions aligned with their documented behavior.
 
 ## KEY DECISIONS (pre-answered)
 | Question | Answer | Spec Reference |
 |---|---|---|
 | What happens to invalid configuration booleans? | Warn once and use the configured default. | PART 5 |
-| Does debug mode bypass debug authentication? | No; every debug endpoint requires the operator token. | PART 6 |
+| Does debug mode bypass debug authentication? | No; debug endpoints require the operator token. | PART 6 |
 
 ## TERMINOLOGY
 | Term | Meaning |
 |---|---|
-| Configuration input | Environment, config file, or startup flag. | PART 5 |
+| Configuration input | A documented environment, file, or startup value. | PART 5 |
 | Request input | User-provided API, form, or JSON value. | PART 5 |
 
 ## QUICK REFERENCE
-Use shared config parsing, keep secrets sanitized, and mount diagnostics only behind the debug switch plus operator authentication.
+Use documented keys, precedence, safe defaults, hot reload, and secret redaction.
 
 ---
 For complete details, see AI.md PART 5, 6, 12

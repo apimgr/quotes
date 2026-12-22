@@ -39,6 +39,23 @@ owner_token: quotes_owner_token_qwhzkfta
 - No paid tiers or customer API keys. Template-required abuse rate limiting and linked MCP credentials do not create access tiers
 - No voting, favoriting, or social features
 
+### Homepage
+
+- `title`: Find a quote
+- `description`: Browse original quotes and jokes from the Quotes collections.
+- `lead_component`: `quote-browser`
+- The quote browser is the functional lead component. It provides the existing category and author filters, paginated quote results, and random quote action.
+
+### UI components
+
+| Name | Block and elements | Variants and states |
+|---|---|---|
+| `quote-browser` | The homepage quote filter form, random quote link, result list, and pagination | Filtered and unfiltered results; empty results; first, middle, and last pages |
+
+### JavaScript features
+
+No project-defined JavaScript.
+
 ### Roles & permissions
 
 There are no user accounts. Public browsing, REST, and GraphQL require no authentication. Template-required MCP and credential-management actions use revocable credentials without creating accounts.
@@ -124,8 +141,8 @@ Project-defined quote routes are public and read-only. Template-defined pages an
 | GET | `/api/v1/server/help/mcp` | None | MCP connection information. |
 | POST | `/api/v1/server/preferences/tokens/primary` | None unless a valid owner token is already supplied | Issue a primary owner token; rejects callers already presenting a valid owner credential. |
 | GET, POST | `/api/v1/server/preferences/tokens` | Primary owner token | List token metadata as `primary`, `linked`, and `max_linked`, or create a linked token with `name`, optional `scope` (`read` or `read-write`, default `read-write`), and optional `expires` or `expires_on`. |
-| POST | `/api/v1/server/preferences/tokens/{id}/{reveal,rotate}` | Primary owner token | Reveal or rotate a linked token; scope remains unchanged on rotation. |
-| PATCH, DELETE | `/api/v1/server/preferences/tokens/{id}` | Primary owner token | Rename/change expiry or revoke a linked token by its public UUIDv7 ID. Scope changes require revoke and recreation. |
+| POST | `/api/v1/server/preferences/tokens/{token_id}/{reveal,rotate}` | Primary owner token | Reveal or rotate a linked token; scope remains unchanged on rotation. |
+| PATCH, DELETE | `/api/v1/server/preferences/tokens/{token_id}` | Primary owner token | Rename/change expiry or revoke a linked token by its public UUIDv7 ID. Scope changes require revoke and recreation. |
 | POST | `/api/v1/server/preferences/tokens/primary/{reveal,rotate}` | Primary owner token | Reveal or rotate the primary token. |
 | DELETE | `/api/v1/server/preferences/tokens/primary` | Primary owner token | Revoke the primary token and delete the anonymous owner and its data. |
 | POST | `/api/v1/server/mcp`, `/api/mcp`, `/mcp` | Linked credential | Streamable HTTP access to quote tools. |

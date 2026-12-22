@@ -36,8 +36,8 @@ Quote reads are public and read-only. MCP and owner-token management require the
 | POST | `/api/v1/server/preferences/tokens/primary/{reveal,rotate}` | Reveal or rotate the primary token |
 | DELETE | `/api/v1/server/preferences/tokens/primary` | Revoke the primary token and its owner |
 | POST | `/api/v1/server/preferences/tokens` | Create a linked token (`name`, optional `scope` of `read` or `read-write`, and optional `expires` or `expires_on`; scope defaults to `read-write`) |
-| POST | `/api/v1/server/preferences/tokens/{id}/{reveal,rotate}` | Reveal or rotate a linked token |
-| PATCH, DELETE | `/api/v1/server/preferences/tokens/{id}` | Update or revoke a linked token; `{id}` is the public UUIDv7 token ID |
+| POST | `/api/v1/server/preferences/tokens/{token_id}/{reveal,rotate}` | Reveal or rotate a linked token |
+| PATCH, DELETE | `/api/v1/server/preferences/tokens/{token_id}` | Update or revoke a linked token; `{token_id}` is the public UUIDv7 token ID |
 | GET | `/api/v1/server/preferences` | Read the browser's theme and language preferences |
 | POST | `/api/v1/server/preferences` | Apply valid theme or language preferences only after this device accepts preference cookies; otherwise return `consent_required` and list the values as ignored |
 | GET | `/api/v1/server/preferences/sync` | Export preferences as a URL and base64url code |

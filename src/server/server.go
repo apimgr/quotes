@@ -2670,7 +2670,7 @@ func home(w http.ResponseWriter, r *http.Request, store *catalog.Catalog) {
 		renderLocalizedErrorPage(w, r, http.StatusBadRequest, "errors.page.invalid_filter_title", "errors.page.invalid_filter")
 		return
 	}
-	data := map[string]interface{}{"quotes": quotes, "categories": store.Categories(), "category": category, "author": author, "total": total, "page": page, "limit": limit, "pages": (total + limit - 1) / limit, "theme": themeFor(r), "csrf": ensureCSRFCookie(w, r)}
+	data := map[string]interface{}{"homepage": homepageData(languageFor(r)), "quotes": quotes, "categories": store.Categories(), "category": category, "author": author, "total": total, "page": page, "limit": limit, "pages": (total + limit - 1) / limit, "theme": themeFor(r), "csrf": ensureCSRFCookie(w, r)}
 	writeHTML(w, r, homeTemplate, pageData(r, data))
 }
 

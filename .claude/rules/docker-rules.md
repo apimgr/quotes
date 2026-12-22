@@ -3,14 +3,14 @@
 ⚠️ **These rules are NON-NEGOTIABLE. Violations are bugs.** ⚠️
 
 ## CRITICAL - NEVER DO
-- Never run containers as privileged or expose unnecessary ports, mounts, or capabilities.
+- Never run containers privileged or expose unnecessary ports, mounts, or capabilities.
 - Never bake credentials or mutable runtime data into an image.
-- Never use floating, unsafe container behavior where the spec requires pinned or constrained configuration.
+- Never copy or symlink project binaries into images; build inside the prescribed image stages.
 
 ## CRITICAL - ALWAYS DO
-- Use the specified base image, build/runtime separation, non-root behavior, and health checks.
-- Keep image entrypoints and compose services aligned with the server CLI and configuration.
-- Use explicit volumes for persistent data and preserve safe defaults.
+- Use `docker/Dockerfile` and `docker/Dockerfile.dev`, specified base images, build/runtime separation, non-root behavior, and health checks.
+- Keep image entrypoints and compose services aligned with server CLI and configuration.
+- Use explicit persistent volumes and preserve documented safe defaults.
 
 ## KEY DECISIONS (pre-answered)
 | Question | Answer | Spec Reference |
@@ -21,10 +21,10 @@
 ## TERMINOLOGY
 | Term | Meaning |
 |---|---|
-| Runtime volume | A mounted persistent location for mutable application state. | PART 26 |
+| Runtime volume | A mounted location for mutable application state. | PART 26 |
 
 ## QUICK REFERENCE
-Least privilege, explicit persistence, health checks, and no embedded secrets.
+Use prescribed Dockerfiles, least privilege, explicit persistence, and no embedded secrets.
 
 ---
 For complete details, see AI.md PART 26
