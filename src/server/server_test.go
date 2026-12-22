@@ -270,6 +270,7 @@ func TestPublicRoutes(t *testing.T) {
 		{"/quotes/1", http.StatusOK, "A good beginning is a promise kept to your future self."},
 		{"/quotes/999999", http.StatusNotFound, "Not found"},
 		{"/server/about", http.StatusOK, "public domain under CC0"},
+		{"/server/terms", http.StatusOK, "dedicated to the public domain under CC0 1.0 Universal"},
 		{"/security.txt", http.StatusNotFound, "Not found"},
 		{"/server/help", http.StatusOK, "Help"},
 		{"/server/help/mcp", http.StatusOK, "MCP"},

@@ -1101,7 +1101,7 @@
     "use_intro": "Use the service lawfully, respect others, and do not bypass rate limits or access controls.",
     "security_policy_link": "Do not test beyond the published security policy.",
     "content_heading": "Content and attribution",
-    "content": "The embedded quote and joke collections are original project content available under the repository license. If a future release includes third-party content, its source and applicable terms will be documented with the collection.",
+    "content": "The embedded quote and joke collections are original project content dedicated to the public domain under CC0 1.0 Universal. The software and its documentation are licensed under the MIT License. If a future release includes third-party content, its source and applicable terms will be documented with the collection.",
     "liability_heading": "Liability",
     "liability": "The service is provided as is, without warranty of any kind. To the extent the law allows, the operator is not liable for loss arising from use of the service.",
     "changes_heading": "Changes and governing law",
