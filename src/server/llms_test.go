@@ -10,6 +10,8 @@ import (
 )
 
 func TestLLMSAliasesHonorConfigurationAndSanitizeSections(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	previous := config.Get().Web.LLMS
 	config.Get().Web.LLMS = config.LLMSConfig{
 		IncludeEndpoints: false,

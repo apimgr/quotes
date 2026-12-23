@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apimgr/quotes/src/httpclient"
 	"github.com/apimgr/quotes/src/securitypgp"
 )
 
@@ -60,7 +61,7 @@ func fetchResearcherPublicKey(ctx context.Context, address string) (string, erro
 		}
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := httpclient.CloneDefaultTransport()
 	transport.DialContext = func(dialContext context.Context, network, target string) (net.Conn, error) {
 		host, requestedPort, err := net.SplitHostPort(target)
 		if err != nil || !strings.EqualFold(host, parsed.Hostname()) || requestedPort != port {
@@ -68,7 +69,7 @@ func fetchResearcherPublicKey(ctx context.Context, address string) (string, erro
 		}
 		return dialer.DialContext(dialContext, network, net.JoinHostPort(resolved[0].String(), port))
 	}
-	client := &http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: httpclient.WrapServerTransport(transport), Timeout: 8 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return "", err

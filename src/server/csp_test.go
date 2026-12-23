@@ -17,6 +17,7 @@ import (
 )
 
 func TestCSPPolicyDefaultsAndHTTPSUpgrade(t *testing.T) {
+	useDevelopmentMode(t)
 	t.Setenv("DOMAIN", "quotes.example.test")
 	cfg := config.DefaultConfig().Web.CSP
 	httpRequest := httptest.NewRequest("GET", "http://quotes.example.test/", nil)
@@ -179,7 +180,7 @@ func TestSecurityResponseHeadersFollowAIConfiguration(t *testing.T) {
 	cfg.Web.Headers.CORP = "same-site"
 	cfg.Web.CSP = config.DefaultConfig().Web.CSP
 	t.Cleanup(func() { cfg.Web.HSTS, cfg.Web.Headers, cfg.Web.CSP = oldHSTS, oldHeaders, oldCSP })
-	handler := cors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	handler := testCORSHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	plain := httptest.NewRecorder()
 	handler.ServeHTTP(plain, httptest.NewRequest(http.MethodGet, "http://quotes.example.test/", nil))
 	if plain.Header().Get("Strict-Transport-Security") != "" {
@@ -204,6 +205,7 @@ func TestSecurityResponseHeadersFollowAIConfiguration(t *testing.T) {
 }
 
 func TestFrontendCSRFAndSecFetchScopes(t *testing.T) {
+	useDevelopmentMode(t)
 	t.Setenv("DOMAIN", "embed.example.test")
 	cfg := config.Get()
 	previousCSRF, previousHeaders := cfg.Server.CSRF, cfg.Web.Headers
@@ -215,7 +217,7 @@ func TestFrontendCSRFAndSecFetchScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := cors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	handler := testCORSHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	request := httptest.NewRequest(http.MethodPost, "http://quotes.example.test/server/preferences", strings.NewReader(""))
 	request = request.WithContext(context.WithValue(request.Context(), csrfSecretContextKey{}, secret))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")

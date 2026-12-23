@@ -306,7 +306,7 @@ func directoriesForOS(projectName, goos string, privileged bool, homeDir string,
 			Cache: filepath.Join(base, "cache"), Logs: filepath.Join("/data/log", projectName),
 			Backup: filepath.Join("/data/backups", projectName), PID: filepath.Join(base, projectName+".pid"),
 			SSL: filepath.Join("/config", projectName, "ssl"), Security: filepath.Join(base, "security"),
-			Database: filepath.Join(base, "db"),
+			Database: "/data/db/sqlite",
 		}
 	}
 	base := filepath.Join(OrgName, projectName)
@@ -318,15 +318,16 @@ func directoriesForOS(projectName, goos string, privileged bool, homeDir string,
 			if root == "" {
 				root = `C:\ProgramData`
 			}
-			configDir = filepath.Join(root, base)
-			dataDir = filepath.Join(configDir, "data")
-			cacheDir = filepath.Join(configDir, "cache")
-			logsDir = filepath.Join(configDir, "logs")
+			rootDir := filepath.Join(root, base)
+			configDir = filepath.Join(rootDir, "config")
+			dataDir = filepath.Join(rootDir, "data")
+			cacheDir = filepath.Join(rootDir, "cache")
+			logsDir = filepath.Join(rootDir, "logs")
 			backupDir = filepath.Join(root, "Backups", base)
-			pidDir = configDir
-			sslDir = filepath.Join(configDir, "ssl")
+			pidDir = rootDir
+			sslDir = filepath.Join(rootDir, "ssl")
 			securityDir = filepath.Join(dataDir, "security")
-			databaseDir = filepath.Join(configDir, "db")
+			databaseDir = filepath.Join(dataDir, "db")
 		case "darwin":
 			configDir = filepath.Join("/Library/Application Support", base)
 			dataDir = filepath.Join(configDir, "data")
@@ -336,7 +337,7 @@ func directoriesForOS(projectName, goos string, privileged bool, homeDir string,
 			pidDir = filepath.Join("/var/run", base)
 			sslDir = filepath.Join(configDir, "ssl")
 			securityDir = filepath.Join(dataDir, "security")
-			databaseDir = filepath.Join(configDir, "db")
+			databaseDir = filepath.Join(dataDir, "db")
 		case "freebsd", "openbsd", "netbsd":
 			configDir = filepath.Join("/usr/local/etc", base)
 			dataDir = filepath.Join("/var/db", base)

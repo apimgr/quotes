@@ -56,6 +56,7 @@ import (
 	swaggertheme "github.com/apimgr/quotes/src/swagger"
 	"github.com/apimgr/quotes/src/vulndb"
 	"github.com/graphql-go/graphql"
+	"golang.org/x/net/publicsuffix"
 )
 
 const apiVersion = "v1"
@@ -755,6 +756,8 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 		vulnerabilityDB = extras[0].VulnerabilityDB
 	}
 	healthRegistry := buildApplicationHealthRegistry(store, geoManager, config.Get().Server.GeoIP.Enabled, extrasBlocklists(extras), config.Get().Server.Security.Blocklists, vulnerabilityDB)
+	activeHealthRegistry.Store(healthRegistry)
+	healthRegistry.Snapshot(time.Now())
 	health := func(w http.ResponseWriter, r *http.Request) {
 		status := healthStatus(store, version, buildCommit, buildDate, databaseStore, schedulerRunner, i2pManager, torManager, healthRegistry, languageFor(r))
 		accept := r.Header.Get("Accept")
@@ -932,7 +935,7 @@ func newHandlerWithRegistry(store *catalog.Catalog, version, buildStamp string, 
 		handler = metricsRegistry.Middleware(handler)
 	}
 	handler = methodGuard(handler)
-	handler = cors(handler)
+	handler = cors(handler, mux, originRegistry)
 	handler = geoIPFilter(handler, geoManager, geoPolicy)
 	handler = limitRequests(handler, limiter)
 	handler = requestLimit(handler)
@@ -1871,11 +1874,8 @@ func isTrustedProxy(address netip.Addr, configured []string) bool {
 	return false
 }
 
-func cors(next http.Handler) http.Handler {
+func cors(next http.Handler, mux routeHandler, origins *originRegistry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -1923,8 +1923,8 @@ func cors(next http.Handler) http.Handler {
 			}
 			w.Header().Set("Strict-Transport-Security", hsts)
 		}
-		if r.Method == http.MethodOptions {
-			serverTimingWriterFor(w, headers.ServerTimingInDebugOnly).WriteHeader(http.StatusNoContent)
+		if handled, status := applyCORS(w, r, mux, origins); handled {
+			serverTimingWriterFor(w, headers.ServerTimingInDebugOnly).WriteHeader(status)
 			return
 		}
 		if gpcOptOut(r) {
@@ -2931,35 +2931,42 @@ func requestOrigin(r *http.Request) string {
 		return "http://" + onion
 	}
 	scheme := requestScheme(r)
-	host := r.Host
 	trustedProxy, trustedContext := r.Context().Value(trustedProxyContextKey{}).(bool)
 	if !trustedContext {
 		if peer, err := normalizeIP(r.RemoteAddr); err == nil {
 			trustedProxy = isTrustedProxy(peer, config.Get().Server.TrustedProxies.Additional)
 		}
 	}
+	domains := domainList(os.Getenv("DOMAIN"))
+	host := ""
+	forwardedHost := false
 	if trustedProxy {
 		for _, name := range []string{"X-Forwarded-Host", "X-Real-Host", "X-Original-Host"} {
 			if values := r.Header.Values(name); len(values) != 0 {
 				if candidate := strings.TrimSpace(strings.Split(values[0], ",")[0]); candidate != "" {
-					host = candidate
+					if validRequestHost(candidate) && (len(domains) == 0 || matchesDomain(candidate, domains)) {
+						host = candidate
+						forwardedHost = true
+					}
 					break
 				}
 			}
 		}
 	}
-	domains := domainList(os.Getenv("DOMAIN"))
-	if !validRequestHost(host) || (len(domains) != 0 && !matchesDomain(host, domains)) {
-		if len(domains) == 0 {
-			return ""
-		}
-		host = domains[0]
+	if host == "" && validRequestHost(r.Host) && isOwnRequestHost(r.Host, domains, requestOriginRegistry(r)) {
+		host = r.Host
+	}
+	if host == "" {
+		host = detectedFQDN(domains)
+	}
+	if host == "" {
+		return ""
 	}
 	parsed, err := url.Parse("http://" + host)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return ""
 	}
-	if trustedProxy {
+	if trustedProxy && forwardedHost {
 		if values := r.Header.Values("X-Forwarded-Port"); len(values) != 0 {
 			if port := validURLPort(strings.TrimSpace(strings.Split(values[0], ",")[0])); port != "" {
 				parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
@@ -2982,6 +2989,94 @@ func requestOrigin(r *http.Request) string {
 		parsed.Host = parsed.Hostname()
 	}
 	return scheme + "://" + parsed.Host
+}
+
+func requestOriginRegistry(r *http.Request) *originRegistry {
+	registry, _ := r.Context().Value(originRegistryContextKey{}).(*originRegistry)
+	return registry
+}
+
+func isOwnRequestHost(host string, domains []string, registry *originRegistry) bool {
+	parsed, err := url.Parse("http://" + host)
+	if err != nil || parsed.Hostname() == "" {
+		return false
+	}
+	name := strings.ToLower(parsed.Hostname())
+	if name == "localhost" || net.ParseIP(name) != nil {
+		return false
+	}
+	if len(domains) != 0 {
+		return matchesDomain(host, domains)
+	}
+	for _, origin := range registry.list() {
+		if learned, parseErr := url.Parse(origin); parseErr == nil && strings.EqualFold(learned.Hostname(), name) {
+			return true
+		}
+	}
+	for _, candidate := range []string{systemHostname(), os.Getenv("HOSTNAME")} {
+		if validRequestHost(candidate) && strings.EqualFold(strings.Split(candidate, ":")[0], name) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectedFQDN(domains []string) string {
+	if len(domains) != 0 {
+		return domains[0]
+	}
+	for _, candidate := range []string{systemHostname(), os.Getenv("HOSTNAME")} {
+		candidate = strings.TrimSpace(candidate)
+		if validRequestHost(candidate) && !strings.EqualFold(candidate, "localhost") {
+			return candidate
+		}
+	}
+	ipv6 := publicIPAddress("tcp6")
+	if ipv6 == "" {
+		ipv6, _ = publicInterfaceIPs()
+	}
+	if ipv6 != "" {
+		return "[" + ipv6 + "]"
+	}
+	return publicIPAddress("tcp4")
+}
+
+func systemHostname() string {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return hostname
+}
+
+func publicInterfaceIPs() (string, string) {
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", ""
+	}
+	var ipv6, ipv4 string
+	for _, address := range addresses {
+		var ip net.IP
+		switch value := address.(type) {
+		case *net.IPNet:
+			ip = value.IP
+		case *net.IPAddr:
+			ip = value.IP
+		default:
+			continue
+		}
+		if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			continue
+		}
+		if value := ip.To4(); value != nil {
+			if ipv4 == "" {
+				ipv4 = value.String()
+			}
+		} else if ipv6 == "" {
+			ipv6 = ip.String()
+		}
+	}
+	return ipv6, ipv4
 }
 
 func domainList(value string) []string {
@@ -3016,7 +3111,7 @@ func validRequestHost(host string) bool {
 	}
 	name := parsed.Hostname()
 	if net.ParseIP(name) != nil {
-		return true
+		return false
 	}
 	if len(name) == 0 || len(name) > 253 || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
 		return false
@@ -3031,7 +3126,14 @@ func validRequestHost(host string) bool {
 			}
 		}
 	}
-	return true
+	if mode.IsDevelopment() {
+		return name == "localhost" || strings.Contains(name, ".")
+	}
+	if name == "localhost" {
+		return false
+	}
+	suffix, icann := publicsuffix.PublicSuffix(name)
+	return icann && suffix != name
 }
 
 func validURLPort(value string) string {

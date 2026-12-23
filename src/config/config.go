@@ -651,7 +651,18 @@ type GeoIPConfig struct {
 type SchedulerConfig struct {
 	Timezone      string                         `yaml:"timezone"`
 	CatchUpWindow string                         `yaml:"catch_up_window"`
-	Tasks         map[string]SchedulerTaskConfig `yaml:"tasks"`
+	Tasks         map[string]SchedulerTaskConfig `yaml:"-"`
+}
+
+func (config SchedulerConfig) MarshalYAML() (interface{}, error) {
+	values := map[string]interface{}{
+		"timezone":        config.Timezone,
+		"catch_up_window": config.CatchUpWindow,
+	}
+	for name, task := range config.Tasks {
+		values[name] = task
+	}
+	return values, nil
 }
 
 type TorConfig struct {
@@ -1010,23 +1021,26 @@ func defaultSchedulerConfig() SchedulerConfig {
 		Timezone:      "America/New_York",
 		CatchUpWindow: "1h",
 		Tasks: map[string]SchedulerTaskConfig{
-			"ssl_renewal":      {Schedule: "0 3 * * *", Enabled: true},
-			"geoip_update":     {Schedule: "0 3 * * 0", Enabled: true},
-			"blocklist_update": {Schedule: "0 4 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
-			"security_cleanup": {Schedule: "30 3 * * *", Enabled: true},
-			"keyserver_retry":  {Schedule: "@every 15m", Enabled: true},
-			"cve_update":       {Schedule: "0 5 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
-			"update_check":     {Schedule: "0 6 * * *", Enabled: true},
-			"token_cleanup":    {Schedule: "@every 15m", Enabled: true},
-			"ip_block_cleanup": {Schedule: "@every 1m", Enabled: true},
-			"log_rotation":     {Schedule: "0 0 * * *", Enabled: true},
-			"backup_daily":     {Schedule: "0 2 * * *", Enabled: true},
-			"backup_hourly":    {Schedule: "@hourly", Enabled: false},
-			"disk_check":       {Schedule: "@every 5m", Enabled: true},
-			"database_check":   {Schedule: "@every 1m", Enabled: true},
-			"healthcheck_self": {Schedule: "@every 5m", Enabled: true},
-			"tor_health":       {Schedule: "@every 10m", Enabled: true},
-			"i2p_health":       {Schedule: "@every 10m", Enabled: true},
+			"ssl_renewal":         {Schedule: "0 3 * * *", Enabled: true},
+			"geoip_update":        {Schedule: "0 3 * * 0", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
+			"cookie_key_rotation": {Schedule: "20 3 * * *", Enabled: true},
+			"health_probe":        {Schedule: "@every 30s", Enabled: true},
+			"public_ip_refresh":   {Schedule: "@every 12h", Enabled: true},
+			"blocklist_update":    {Schedule: "0 4 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "1h"},
+			"security_cleanup":    {Schedule: "30 3 * * *", Enabled: true},
+			"keyserver_retry":     {Schedule: "@every 15m", Enabled: true},
+			"cve_update":          {Schedule: "0 5 * * *", Enabled: true, RetryOnFail: true, RetryDelay: "5m"},
+			"update_check":        {Schedule: "0 6 * * *", Enabled: true},
+			"token_cleanup":       {Schedule: "@every 15m", Enabled: true},
+			"ip_block_cleanup":    {Schedule: "@every 1m", Enabled: true},
+			"log_rotation":        {Schedule: "0 0 * * *", Enabled: true},
+			"backup_daily":        {Schedule: "0 2 * * *", Enabled: true},
+			"backup_hourly":       {Schedule: "@hourly", Enabled: false},
+			"disk_check":          {Schedule: "@every 5m", Enabled: true},
+			"database_check":      {Schedule: "@every 1m", Enabled: true},
+			"healthcheck_self":    {Schedule: "@every 5m", Enabled: true},
+			"tor_health":          {Schedule: "@every 10m", Enabled: true},
+			"i2p_health":          {Schedule: "@every 10m", Enabled: true},
 		},
 	}
 }
@@ -1208,7 +1222,7 @@ func validateSchedulerTaskTimeouts(cfg *Config) error {
 		}
 		timeout, err := time.ParseDuration(value)
 		if err != nil || timeout <= 0 {
-			return fmt.Errorf("server.scheduler.tasks.%s.timeout must be a positive duration", name)
+			return fmt.Errorf("server.scheduler.%s.timeout must be a positive duration", name)
 		}
 		task.Timeout = value
 		cfg.Server.Scheduler.Tasks[name] = task
@@ -3230,8 +3244,5 @@ func GetTheme() string {
 // GetCORS returns the CORS setting
 func GetCORS() string {
 	cfg := Get()
-	if cfg.WebSecurity.CORS == "" {
-		return "*"
-	}
 	return cfg.WebSecurity.CORS
 }

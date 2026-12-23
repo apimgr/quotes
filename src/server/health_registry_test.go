@@ -36,6 +36,21 @@ func TestHealthRegistryCachesAndReturnsCopies(t *testing.T) {
 	}
 }
 
+func TestRefreshHealthProbesRefreshesActiveRegistry(t *testing.T) {
+	registry := newHealthRegistry()
+	calls := 0
+	registry.Register("data_quotes", true, func() string {
+		calls++
+		return "ok"
+	})
+	activeHealthRegistry.Store(registry)
+	t.Cleanup(func() { activeHealthRegistry.Store(nil) })
+	RefreshHealthProbes()
+	if calls != 1 || len(registry.Snapshot(time.Now())) != 1 {
+		t.Fatalf("health probe refresh calls=%d", calls)
+	}
+}
+
 func TestApplicationHealthRegistryRegistersQuoteAndGeoIPDatasets(t *testing.T) {
 	store, err := catalog.LoadEmbedded()
 	if err != nil {

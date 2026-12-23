@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/apimgr/quotes/src/config"
+	"github.com/apimgr/quotes/src/httpclient"
 	"github.com/apimgr/quotes/src/paths"
 	"github.com/cretz/bine/control"
 	"github.com/pires/go-proxyproto"
@@ -453,10 +454,10 @@ func (tm *TorManager) GetHTTPClient(useTor bool) *http.Client {
 	if service == nil || service.dialer == nil {
 		return client
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := httpclient.CloneDefaultTransport()
 	transport.Proxy = nil
 	transport.DialContext = service.dialer.DialContext
-	client.Transport = transport
+	client.Transport = httpclient.WrapServerTransport(transport)
 	return client
 }
 
@@ -887,10 +888,10 @@ func (s *TorService) GetHTTPClient(useTor bool) *http.Client {
 	if !useTor || s == nil || s.dialer == nil {
 		return client
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := httpclient.CloneDefaultTransport()
 	transport.Proxy = nil
 	transport.DialContext = s.dialer.DialContext
-	client.Transport = transport
+	client.Transport = httpclient.WrapServerTransport(transport)
 	return client
 }
 

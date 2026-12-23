@@ -11,6 +11,8 @@ import (
 )
 
 func TestRobotsAndSitemapStayConsistent(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	previous := config.Get().WebRobots
 	config.Get().WebRobots = config.WebRobotsConfig{Allow: []string{"/", "/api"}, Deny: []string{"/server/security/thanks"}}
 	t.Cleanup(func() { config.Get().WebRobots = previous })
@@ -61,6 +63,8 @@ func TestRobotsRequiresTrustedOrigin(t *testing.T) {
 }
 
 func TestSitemapUsesIndexForConfiguredChunkLimit(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	previous := config.Get().Web.Sitemap
 	config.Get().Web.Sitemap = config.SitemapConfig{MaxURLs: 2}
 	t.Cleanup(func() { config.Get().Web.Sitemap = previous })

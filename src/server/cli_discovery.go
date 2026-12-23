@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -37,6 +38,8 @@ type originRegistry struct {
 	ordered []string
 }
 
+type originRegistryContextKey struct{}
+
 func newOriginRegistry() *originRegistry {
 	return &originRegistry{known: make(map[string]struct{})}
 }
@@ -65,6 +68,7 @@ func (registry *originRegistry) list() []string {
 
 func rememberDiscoveryOrigins(next http.Handler, registry *originRegistry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(context.WithValue(r.Context(), originRegistryContextKey{}, registry))
 		trusted, _ := r.Context().Value(trustedProxyContextKey{}).(bool)
 		if trusted {
 			registry.add(requestOrigin(r))

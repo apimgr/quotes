@@ -47,6 +47,36 @@ func TestLoadSaveAndDefaults(t *testing.T) {
 	if err := Save(); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte("web-security:\n  cors: \"\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetCORS(); got != "" {
+		t.Fatalf("empty CORS setting = %q, want disabled", got)
+	}
+}
+
+func TestSchedulerTasksUseDirectYAMLKeys(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "server.yml")
+	if err := os.WriteFile(configPath, []byte("server:\n  scheduler:\n    public_ip_refresh:\n      enabled: false\n      schedule: '@every 12h'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := cfg.Server.Scheduler.Tasks["public_ip_refresh"]; task.Enabled || task.Schedule != "@every 12h" {
+		t.Fatalf("direct scheduler task = %#v", task)
+	}
+	encoded, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), "public_ip_refresh:") || strings.Contains(string(encoded), "tasks:") {
+		t.Fatalf("scheduler YAML did not use direct task keys: %s", encoded)
+	}
 }
 
 func TestLoadRejectsRateLimitWindowsOutsideSupportedRange(t *testing.T) {
@@ -554,10 +584,12 @@ func TestBrandingPageContentSurvivesYAMLRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded Config
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	decoder.KnownFields(true)
-	if err := decoder.Decode(&decoded); err != nil {
+	configPath := filepath.Join(t.TempDir(), "server.yml")
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Load(configPath)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if decoded.Server.Branding.Content.About == nil || decoded.Server.Branding.Content.About.Format != "md" || decoded.Server.Branding.Content.About.Body.Languages["fr"] != "À propos" {

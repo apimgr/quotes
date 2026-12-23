@@ -157,12 +157,16 @@ func TestDefaultDirsForOperatingSystems(t *testing.T) {
 
 	values["ProgramData"] = `D:\ProgramData`
 	config, data, logs = defaultDirsForOS("demo", "windows", true, `C:\Users\user`, getenv)
-	if config != filepath.Join(`D:\ProgramData`, OrgName, "demo") || data != filepath.Join(`D:\ProgramData`, OrgName, "demo", "data") || logs != filepath.Join(`D:\ProgramData`, OrgName, "demo", "logs") {
+	if config != filepath.Join(`D:\ProgramData`, OrgName, "demo", "config") || data != filepath.Join(`D:\ProgramData`, OrgName, "demo", "data") || logs != filepath.Join(`D:\ProgramData`, OrgName, "demo", "logs") {
 		t.Fatalf("root Windows directories = %q %q %q", config, data, logs)
+	}
+	windowsAdmin := directoriesForOS("demo", "windows", true, `C:\Users\user`, getenv, false)
+	if windowsAdmin.Database != filepath.Join(`D:\ProgramData`, OrgName, "demo", "data", "db") {
+		t.Fatalf("root Windows database = %q", windowsAdmin.Database)
 	}
 	values["ProgramData"] = ""
 	config, _, _ = defaultDirsForOS("demo", "windows", true, "", getenv)
-	if config != filepath.Join(`C:\ProgramData`, OrgName, "demo") {
+	if config != filepath.Join(`C:\ProgramData`, OrgName, "demo", "config") {
 		t.Fatalf("default ProgramData config = %q", config)
 	}
 
@@ -215,10 +219,13 @@ func TestDirectoryLayoutForRemainingPlatforms(t *testing.T) {
 			if dirs.Config != test.wantConfig || dirs.Data != test.wantData || dirs.Backup != test.wantBackup {
 				t.Fatalf("directories = %#v", dirs)
 			}
+			if test.name == "macOS administrator" && dirs.Database != filepath.Join(test.wantData, "db") {
+				t.Fatalf("macOS administrator database = %q", dirs.Database)
+			}
 		})
 	}
 	container := directoriesForOS("demo", "linux", true, "/root", getenv, true)
-	if container.Config != "/config/demo" || container.Data != "/data/demo" || container.Database != "/data/demo/db" || container.PID != "/data/demo/demo.pid" {
+	if container.Config != "/config/demo" || container.Data != "/data/demo" || container.Database != "/data/db/sqlite" || container.PID != "/data/demo/demo.pid" {
 		t.Fatalf("container directories = %#v", container)
 	}
 }

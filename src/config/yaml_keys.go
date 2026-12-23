@@ -12,6 +12,14 @@ import (
 
 var yamlUnmarshalerType = reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
 
+var schedulerTaskNames = map[string]struct{}{
+	"backup_daily": {}, "backup_hourly": {}, "blocklist_update": {}, "cookie_key_rotation": {},
+	"cve_update": {}, "database_check": {}, "disk_check": {}, "geoip_update": {},
+	"health_probe": {}, "healthcheck_self": {}, "i2p_health": {}, "ip_block_cleanup": {},
+	"keyserver_retry": {}, "log_rotation": {}, "public_ip_refresh": {}, "security_cleanup": {},
+	"ssl_renewal": {}, "token_cleanup": {}, "tor_health": {}, "update_check": {},
+}
+
 func decodeConfigYAML(file string, content []byte, target interface{}) error {
 	if _, ok := target.(*Config); ok {
 		if normalized, changed, err := normalizeLegacyConfigYAML(content, filepath.Dir(file)); err != nil {
@@ -114,6 +122,31 @@ func applyConfigYAMLNode(file string, node *yaml.Node, target reflect.Value, pre
 					reportedDuplicate[name] = true
 				}
 				continue
+			}
+			if target.Type().Name() == "SchedulerConfig" {
+				if name == "tasks" {
+					field := target.FieldByName("Tasks")
+					if err := applyConfigYAMLNode(file, value, field, path); err != nil {
+						return err
+					}
+					continue
+				}
+				if _, taskName := schedulerTaskNames[name]; taskName {
+					tasks := target.FieldByName("Tasks")
+					if tasks.IsNil() {
+						tasks.Set(reflect.MakeMap(tasks.Type()))
+					}
+					mapKey := reflect.ValueOf(name).Convert(tasks.Type().Key())
+					candidate := reflect.New(tasks.Type().Elem()).Elem()
+					if previous := tasks.MapIndex(mapKey); previous.IsValid() {
+						candidate.Set(previous)
+					}
+					if err := applyConfigYAMLNode(file, value, candidate, path); err != nil {
+						return err
+					}
+					tasks.SetMapIndex(mapKey, candidate)
+					continue
+				}
 			}
 			field := yamlField(target, name)
 			if !field.IsValid() || !field.CanSet() {

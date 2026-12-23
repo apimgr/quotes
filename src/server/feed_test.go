@@ -11,6 +11,8 @@ import (
 )
 
 func TestAtomAndRSSFeedsExposeSameRecentItems(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	store, err := catalog.New(map[string][]byte{
 		catalog.CategoryQuotes:      []byte(`[{"id":1,"quote":"one & <two>","author":"A","category":"quotes","source":"original"}]`),
 		catalog.CategoryAnime:       []byte(`[{"id":1,"quote":"three","author":"B","category":"anime","source":"original"}]`),
@@ -55,6 +57,8 @@ func TestAtomAndRSSFeedsExposeSameRecentItems(t *testing.T) {
 }
 
 func TestEmptyFeedsAreValidAndRequireTrustedOrigin(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	response := httptest.NewRecorder()
 	feedHandler(nil, "2026-11-24", false)(response, httptest.NewRequest(http.MethodGet, "https://quotes.example/feed.xml", nil))
 	var feed atomFeed
@@ -62,6 +66,7 @@ func TestEmptyFeedsAreValidAndRequireTrustedOrigin(t *testing.T) {
 		t.Fatalf("empty feed response invalid: status=%d body=%s", response.Code, response.Body.String())
 	}
 	invalid := httptest.NewRecorder()
+	t.Setenv("DOMAIN", "")
 	request := httptest.NewRequest(http.MethodGet, "https://quotes.example/feed.xml", nil)
 	request.Host = "invalid host"
 	feedHandler(nil, "2026-11-24", true)(invalid, request)

@@ -104,6 +104,7 @@ func TestCLIBinaryDownloadServesVerifiedPublicReleaseAndCanRequireAuth(t *testin
 }
 
 func TestAutodiscoverUsesEnvelopeAndOmitsOverlayOriginsFromURLs(t *testing.T) {
+	useDevelopmentMode(t)
 	t.Setenv("DOMAIN", "quotes.example,mirror.example")
 	request := httptest.NewRequest("GET", "https://quotes.example/api/autodiscover", nil)
 	request.RemoteAddr = "192.0.2.10:1234"

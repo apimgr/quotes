@@ -12,6 +12,8 @@ import (
 )
 
 func TestPublishedSecurityPGPKeyAndDisclosure(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	manager, err := securitypgp.New(t.TempDir(), make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)

@@ -33,6 +33,7 @@ import (
 	"github.com/apimgr/quotes/src/config"
 	"github.com/apimgr/quotes/src/database"
 	"github.com/apimgr/quotes/src/geoip"
+	"github.com/apimgr/quotes/src/httpclient"
 	"github.com/apimgr/quotes/src/logging"
 	"github.com/apimgr/quotes/src/mode"
 	notifications "github.com/apimgr/quotes/src/notification"
@@ -159,6 +160,7 @@ func flagWasSet(flags *flag.FlagSet, name string) bool {
 }
 
 func main() {
+	httpclient.InstallServerUserAgent(paths.ProjectName, Version)
 	ignoreReloadSignal()
 	err := service.RunWindowsService(func(stop <-chan struct{}) error { return runWithStop(os.Args[1:], stop) })
 	if err != nil {
@@ -436,6 +438,11 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 	defer closeWithLog("application logs", logger.Close)
 	log.SetOutput(io.MultiWriter(os.Stderr, logger.Writer()))
 	log.SetFlags(0)
+	publicIPContext, publicIPCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	if err := httpapp.RefreshPublicIPs(publicIPContext); err != nil {
+		log.Printf("WARN public IP detection incomplete")
+	}
+	publicIPCancel()
 	for _, key := range config.GeneratedSecretKeys() {
 		if err := logger.Audit(logging.AuditRecord{
 			Event: "config.secret_generated", Category: "configuration", Severity: "info",
@@ -926,6 +933,23 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 					return err
 				})
 			}
+		case "public_ip_refresh":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				return httpapp.RefreshPublicIPs(ctx)
+			}
+		case "cookie_key_rotation":
+			callback = func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				return RotateAutomaticSecrets(ctx, databaseStore, false, time.Now().UTC())
+			}
+		case "health_probe":
+			callback = func() error {
+				httpapp.RefreshHealthProbes()
+				return nil
+			}
 		case "database_check":
 			callback = func() error {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1095,17 +1119,22 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 			callback = func() error {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				if err := RotateAutomaticSecrets(ctx, databaseStore, false, time.Now().UTC()); err != nil {
-					return err
-				}
 				retentionDays := cfg.Server.Security.Reports.RetentionDays
 				if retentionDays < 1 {
 					retentionDays = 365
 				}
-				cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
+				now := time.Now().UTC()
+				cutoff := now.AddDate(0, 0, -retentionDays).Format(time.RFC3339)
+				auditRetention, retainAuditMirror := auditMirrorRetention(cfg.Server.Logging, cfg.Server.Compliance)
 				if err := databaseStore.Write(ctx, func(tx *sql.Tx) error {
-					_, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM security_reports WHERE closed_at IS NOT NULL AND closed_at <= ?`), cutoff)
-					return err
+					if _, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM security_reports WHERE closed_at IS NOT NULL AND closed_at <= ?`), cutoff); err != nil {
+						return err
+					}
+					if retainAuditMirror {
+						_, err := tx.ExecContext(ctx, databaseStore.MapObjectNames(`DELETE FROM audit_log WHERE timestamp < ?`), now.Add(-auditRetention).Unix())
+						return err
+					}
+					return nil
 				}); err != nil {
 					return err
 				}
@@ -1135,7 +1164,7 @@ func runWithStop(args []string, serviceStop <-chan struct{}) error {
 				}
 				client := &http.Client{Timeout: 5 * time.Second}
 				if scheme == "https" {
-					client.Transport = &http.Transport{TLSClientConfig: &tls.Config{MinVersion: minTLSVersion, ServerName: cfg.Server.FQDN}}
+					client.Transport = httpclient.WrapServerTransport(&http.Transport{TLSClientConfig: &tls.Config{MinVersion: minTLSVersion, ServerName: cfg.Server.FQDN}})
 				}
 				response, err := client.Do(request)
 				if err != nil {

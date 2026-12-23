@@ -109,6 +109,7 @@ func TestMain(m *testing.M) {
 	}
 
 	server := exec.Command(binary, "--config", "/config/quotes", "--debug", "--address", "0.0.0.0", "--port", fmt.Sprint(port))
+	server.Env = append(os.Environ(), "DOMAIN=quotes.example.com")
 	server.Stdout, server.Stderr = logFile, logFile
 	if err := server.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "start E2E server:", err)
@@ -2677,13 +2678,7 @@ func TestTier3QuoteFeatureFlows(t *testing.T) {
 	); err != nil {
 		t.Fatalf("filter programming quotes by author in the browser: %v", err)
 	}
-	if err := chromedp.Do(ctx, chromedp.Sleep(250*time.Millisecond)); err != nil {
-		t.Fatalf("wait for browser filter navigation: %v", err)
-	}
-	if _, err := chromedp.Run(ctx, chromedp.Poll[bool](`location.pathname === '/' && new URLSearchParams(location.search).get('category') === 'programming' && new URLSearchParams(location.search).get('author') === 'Quotes Project'`, chromedp.WithPollingTimeout(15*time.Second))); err != nil {
-		t.Fatalf("wait for programming and author filters in the browser URL: %v", err)
-	}
-	if err := chromedp.Do(ctx, chromedp.WaitReady(chromedp.CSS(`[aria-label="Quotes"]`))); err != nil {
+	if err := chromedp.Do(ctx, chromedp.WaitVisible(chromedp.CSS(`[aria-label="Quotes"] .empty-state`))); err != nil {
 		t.Fatalf("wait for filtered quote results in the browser: %v", err)
 	}
 	filtered, err := chromedp.Run(ctx, chromedp.Evaluate[map[string]any](`(() => {

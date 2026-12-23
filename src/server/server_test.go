@@ -24,6 +24,7 @@ import (
 	"github.com/apimgr/quotes/src/database"
 	"github.com/apimgr/quotes/src/geoip"
 	"github.com/apimgr/quotes/src/logging"
+	"github.com/apimgr/quotes/src/mode"
 	"github.com/apimgr/quotes/src/overlay"
 	owners "github.com/apimgr/quotes/src/owner"
 	"github.com/apimgr/quotes/src/scheduler"
@@ -33,6 +34,19 @@ func browserRequest(method, target string, body io.Reader) *http.Request {
 	request := httptest.NewRequest(method, target, body)
 	request.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0")
 	return request
+}
+
+func useDevelopmentMode(t *testing.T) {
+	t.Helper()
+	previous := mode.Get()
+	if err := mode.Set("development"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mode.Set(string(previous)); err != nil {
+			t.Errorf("restore application mode: %v", err)
+		}
+	})
 }
 
 func TestSubmittedBlocklistTargetsPreservesRequestBody(t *testing.T) {
@@ -877,6 +891,7 @@ func TestRequestOriginUsesOnlyTheConfiguredTorAddress(t *testing.T) {
 }
 
 func TestRequestOriginResolvesAndValidatesHosts(t *testing.T) {
+	useDevelopmentMode(t)
 	for _, test := range []struct {
 		name      string
 		target    string
@@ -886,15 +901,17 @@ func TestRequestOriginResolvesAndValidatesHosts(t *testing.T) {
 		port      string
 		want      string
 	}{
-		{name: "request host without domain restriction", target: "https://quotes.test/", want: "https://quotes.test"},
-		{name: "untrusted forwarded host ignored", target: "https://quotes.test/", forwarded: "evil.test", want: "https://quotes.test"},
-		{name: "trusted forwarded host accepted", target: "https://quotes.test/", trusted: true, forwarded: "www.quotes.test", want: "https://www.quotes.test"},
-		{name: "trusted forwarded port accepted", target: "https://quotes.test/", trusted: true, port: "8443", want: "https://quotes.test:8443"},
-		{name: "invalid forwarded port ignored", target: "https://quotes.test/", trusted: true, port: "65536", want: "https://quotes.test"},
+		{name: "request host without domain restriction", target: "https://quotes.test/", domain: "quotes.test", want: "https://quotes.test"},
+		{name: "untrusted forwarded host ignored", target: "https://quotes.test/", domain: "quotes.test", forwarded: "evil.test", want: "https://quotes.test"},
+		{name: "trusted forwarded host accepted", target: "https://quotes.test/", domain: "quotes.test", trusted: true, forwarded: "www.quotes.test", want: "https://www.quotes.test"},
+		{name: "trusted forwarded port accepted", target: "https://quotes.test/", domain: "quotes.test", trusted: true, forwarded: "quotes.test", port: "8443", want: "https://quotes.test:8443"},
+		{name: "invalid forwarded port ignored", target: "https://quotes.test/", domain: "quotes.test", trusted: true, forwarded: "quotes.test", port: "65536", want: "https://quotes.test"},
 		{name: "domain mismatch falls back to configured host", target: "https://evil.test/", domain: "quotes.test,api.quotes.test", want: "https://quotes.test"},
 		{name: "trusted host must match configured domain", target: "https://quotes.test/", domain: "quotes.test", trusted: true, forwarded: "evil.test", want: "https://quotes.test"},
 		{name: "invalid request host uses configured host", target: "http://bad..test/", domain: "quotes.test", want: "http://quotes.test"},
 		{name: "invalid host without configured domain is rejected", target: "http://bad..test/", want: ""},
+		{name: "IP request host uses configured host", target: "http://192.0.2.10/", domain: "quotes.test", want: "http://quotes.test"},
+		{name: "non-own request host uses configured host", target: "http://evil.test/", domain: "quotes.test", want: "http://quotes.test"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("DOMAIN", test.domain)
@@ -918,6 +935,39 @@ func TestRequestOriginResolvesAndValidatesHosts(t *testing.T) {
 				t.Fatalf("requestOrigin() = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestValidRequestHostUsesModeSpecificRules(t *testing.T) {
+	previous := mode.Get()
+	if err := mode.Set("production"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mode.Set(string(previous)); err != nil {
+			t.Errorf("restore application mode: %v", err)
+		}
+	})
+	for _, host := range []string{"api.example.com", "my.server.domain.co.uk"} {
+		if !validRequestHost(host) {
+			t.Errorf("production rejected valid host %q", host)
+		}
+	}
+	for _, host := range []string{"localhost", "dev.local", "quotes.example.test", "singlelabel", "192.0.2.1"} {
+		if validRequestHost(host) {
+			t.Errorf("production accepted invalid host %q", host)
+		}
+	}
+	if err := mode.Set("development"); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"localhost", "quotes.example.test"} {
+		if !validRequestHost(host) {
+			t.Errorf("development rejected valid host %q", host)
+		}
+	}
+	if validRequestHost("singlelabel") || validRequestHost("192.0.2.1") {
+		t.Fatal("development accepted a single-label or IP host")
 	}
 }
 
@@ -988,6 +1038,8 @@ func TestErrorAndTextResponses(t *testing.T) {
 }
 
 func TestPreferenceThemeCookieAndSync(t *testing.T) {
+	useDevelopmentMode(t)
+	t.Setenv("DOMAIN", "quotes.example")
 	handler := testHandler(t)
 	request := browserRequest(http.MethodGet, "/server/preferences", nil)
 	response := httptest.NewRecorder()
@@ -1347,6 +1399,7 @@ func TestSecurityMiddleware(t *testing.T) {
 		t.Fatalf("request limit response: %d %s", response.Code, response.Body.String())
 	}
 	request = browserRequest(http.MethodOptions, "/api/v1/quotes", nil)
+	request.Header.Set("Access-Control-Request-Method", http.MethodGet)
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {

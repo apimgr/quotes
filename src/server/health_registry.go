@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apimgr/quotes/src/blocklists"
@@ -39,6 +40,15 @@ type healthRegistry struct {
 
 func newHealthRegistry() *healthRegistry {
 	return &healthRegistry{}
+}
+
+var activeHealthRegistry atomic.Pointer[healthRegistry]
+
+// RefreshHealthProbes updates the cached dataset health checks.
+func RefreshHealthProbes() {
+	if registry := activeHealthRegistry.Load(); registry != nil {
+		registry.Snapshot(time.Now())
+	}
 }
 
 func (registry *healthRegistry) Register(key string, critical bool, check func() string) {
