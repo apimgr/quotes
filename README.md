@@ -117,7 +117,7 @@ See the [security model](docs/security.md), [integrations guide](docs/integratio
 
 ## Development
 
-Go development uses the six Docker-backed Makefile targets: `make build`, `make test`, `make release`, `make docker`, `make clean`, and `make help`. `make test` runs the lint, vulnerability, unit, coverage, and basic binary checks. Run browser E2E checks separately with `./tests/e2e.sh`, and service integration checks with `./tests/incus.sh`. Release builds create local artifacts only; CI publishes releases. Build and release artifacts target Linux, macOS, Windows, and FreeBSD on amd64 and arm64. See the [development guide](docs/development.md).
+Go development uses the six Makefile targets: `make build`, `make test`, `make release`, `make docker`, `make clean`, and `make help`. Build, test, release, and Docker image work uses Docker; clean and help are local housekeeping targets. `make test` runs the lint, vulnerability, unit, coverage, and basic binary checks. Run browser E2E checks separately with `./tests/e2e.sh`, and service integration checks with `./tests/incus.sh`. Release builds create local artifacts only; CI publishes releases. Build and release artifacts target Linux, macOS, Windows, and FreeBSD on amd64 and arm64. See the [development guide](docs/development.md).
 
 ## Disclaimer
 
