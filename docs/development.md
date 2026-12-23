@@ -37,10 +37,11 @@ The checker accepts `--help` and `--version`; both can be passed after the
 script path to inspect its usage without scanning dependencies.
 
 The script scans Go package licenses and temporarily generates a protected
-report under `${TMPDIR:-/tmp}/{project_org}/{internal_name}-XXXXXX`; it removes
-the report directory when it exits. It downloads the pinned `mathutil` module
-into the Go module cache to verify its license file. It fails closed if the
-scanner cannot identify another dependency license or detects a copyleft
-license. The pinned `modernc.org/mathutil` license is checked against its
-tagged upstream `LICENSE` file and added as BSD-3-Clause because `go-licenses`
-cannot classify its nonstandard license metadata.
+report under
+`${TMPDIR:-$HOME/.local/tmp}/{project_org}/{internal_name}/runs/{internal_name}-XXXXXX`;
+it removes the report directory when it exits. It downloads the pinned
+`mathutil` module into the Go module cache to verify its license file. It
+fails closed if the scanner cannot identify another dependency license or
+detects a copyleft license. The pinned `modernc.org/mathutil` license is
+checked against its tagged upstream `LICENSE` file and added as BSD-3-Clause
+because `go-licenses` cannot classify its nonstandard license metadata.
