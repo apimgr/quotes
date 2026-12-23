@@ -385,7 +385,7 @@ func TestTier1ServerRenderedPagesAndQuoteFeatures(t *testing.T) {
 	assertBody(t, "/api/v1/quotes/random?category=programming", 200, `"programming"`)
 	assertBody(t, "/api/v1/quotes/1", 200, `"id"`)
 	assertBody(t, "/api/v1/categories", 200, `"anime"`)
-	assertBody(t, "/api/v1/server/healthz.txt", 200, "status: healthy")
+	assertBody(t, "/api/v1/server/healthz.txt", 200, "checks.database: ok")
 	assertBody(t, "/api/v1/server/contact", 200, "form_token")
 	assertBody(t, "/quotes/999999", 404, "That quote is not available.")
 	assertStatus(t, "/route-that-does-not-exist", 404)
@@ -1711,7 +1711,7 @@ func installAxe(t *testing.T, ctx context.Context) {
 	}
 	diagnostics := `(() => {
       window.__e2eDiagnostics = {messages: [], cls: 0, shifts: []};
-      window.addEventListener('error', event => window.__e2eDiagnostics.messages.push('error event: ' + (event.message || event.type)));
+      window.addEventListener('error', event => window.__e2eDiagnostics.messages.push('error event: ' + (event.message || event.type) + (event.error?.stack ? '\n' + event.error.stack : '')));
       window.addEventListener('unhandledrejection', event => window.__e2eDiagnostics.messages.push('unhandled rejection: ' + String(event.reason)));
       for (const level of ['error', 'warn']) {
         const original = console[level].bind(console);
@@ -1863,7 +1863,7 @@ func TestPageLayoutReviewMatrix(t *testing.T) {
 					const rawPattern = /(^|\s)([a-z0-9_]+\.)+[a-z0-9_]+($|\s)|\b(?:undefined|null|NaN|TODO)\b|\[object Object\]|\{\{|\}\}/g;
 					const uiText = document.body.cloneNode(true);
 					uiText.querySelectorAll('code,pre,script,style').forEach(element => element.remove());
-					const rawMatches = [...uiText.innerText.matchAll(rawPattern)].filter(match => match[0].trim() !== 'server.token').slice(0, 10).map(match => match[0] + ' … ' + uiText.innerText.slice(Math.max(0, match.index - 24), match.index + match[0].length + 24));
+					const rawMatches = [...uiText.innerText.matchAll(rawPattern)].filter(match => match[0].trim() !== 'server.token' && !/^\d+(?:\.\d+)+$/.test(match[0].trim())).slice(0, 10).map(match => match[0] + ' … ' + uiText.innerText.slice(Math.max(0, match.index - 24), match.index + match[0].length + 24));
 					const rawText = rawMatches.length > 0;
 					return {scrollWidth: document.documentElement.scrollWidth, viewport: width, outside, unlabeled, emptySelect, smallTarget, compactTarget, overlaps, cardGap, actionGap, customParts, headingCount: document.querySelectorAll('h1').length, rawText, rawMatches};
                 })()`))

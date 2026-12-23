@@ -12,13 +12,16 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 project_dir=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-project_name=$(basename "$project_dir")
-project_org=$(git -C "$project_dir" remote get-url origin 2>/dev/null | sed -E 's|.*/([^/]+)/[^/]+(\.git)?$|\1|')
+project_name=$(sed -n 's/^project_name:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')
+project_org=$(sed -n 's/^project_org:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')
+internal_name=${INTERNAL_NAME:-$(sed -n 's/^internal_name:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')}
+project_name=${project_name:-$(basename "$project_dir")}
+project_org=${project_org:-$(git -C "$project_dir" remote get-url origin 2>/dev/null | sed -E 's|.*/([^/]+)/[^/]+(\.git)?$|\1|')}
 project_org=${project_org:-$(basename "$(dirname "$project_dir")")}
-internal_name=${INTERNAL_NAME:-$project_name}
-temp_root=${TMPDIR:-/tmp}/$project_org
-mkdir -p "$temp_root"
-build_dir=$(mktemp -d "$temp_root/${internal_name}-XXXXXX")
+internal_name=${internal_name:-$project_name}
+project_tmp_dir=${TMPDIR:-$HOME/.local/tmp}/$project_org/$internal_name
+mkdir -p "$project_tmp_dir/runs" "$project_tmp_dir/go/mod" "$project_tmp_dir/go/build"
+build_dir=$(mktemp -d "$project_tmp_dir/runs/${internal_name}-XXXXXX")
 source_dir=$build_dir/source
 bin_relative=${BINDIR:-binaries}
 case "$bin_relative" in
@@ -28,15 +31,15 @@ case "$bin_relative" in
     ;;
 esac
 bin_dir=$source_dir/$bin_relative
-go_cache=${GO_CACHE:-$build_dir/go/pkg/mod}
-go_build=${GO_BUILD:-$build_dir/go/build}
+go_cache=${GO_CACHE:-$project_tmp_dir/go/mod}
+go_build=${GO_BUILD:-$project_tmp_dir/go/build}
 version=${VERSION:-$(cat "$project_dir/release.txt" 2>/dev/null || true)}
 commit_id=$(git -C "$project_dir" rev-parse --short=7 HEAD)
 version=${version:-$commit_id}
 mkdir -p "$go_cache" "$go_build/xdg" "$go_build/tmp" "$source_dir"
 tar --exclude='./.git' --exclude='./binaries' --exclude='./releases' -cf - -C "$project_dir" . | tar -xf - -C "$source_dir"
 cleanup() {
-  rm -rf -- "$build_dir"
+  rm -r -- "$build_dir"
 }
 trap cleanup EXIT INT TERM
 
@@ -52,6 +55,7 @@ docker run --rm --no-healthcheck --name "${project_name}-${build_suffix}" \
   -v "$source_dir:/app" -v "$go_cache:/usr/local/share/go/pkg/mod" \
   -v "$go_build:/usr/local/share/go/cache" -w /app \
   -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false \
+  -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
   -e XDG_CACHE_HOME=/usr/local/share/go/cache/xdg -e GOTMPDIR=/usr/local/share/go/cache/tmp \
   -e BUILD_GCFLAGS='all=-N -l' \
   -e BUILD_LDFLAGS="$build_ldflags" -e PROJECT_NAME="$project_name" -e BIN_DIR="$bin_relative" \
@@ -68,9 +72,11 @@ if timeout -k 30 "${DOCKER_TIMEOUT:-3600}" docker run --rm --no-healthcheck -i -
   -v "$bin_dir:/app:ro" \
   -v "$build_dir/runtime/config:/config" -v "$build_dir/runtime/data:/data" \
   -v "$build_dir/runtime/cache:/cache" -v "$build_dir/runtime/log:/log" \
+  -v "$build_dir/runtime/test:/test" \
   alpine:latest sh -s -- "$project_name" >"$test_log" 2>&1 <<'ALPINE_TEST'
 set -eu
 project=$1
+mkdir -p /test
 apk add --no-cache curl bash file jq tor i2pd tzdata ca-certificates >/dev/null
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
@@ -78,25 +84,25 @@ server="/app/$project"
 client="/app/$project-cli"
 echo 'Checking server and CLI binaries...'
 "$server" --version || fail 'server --version'
-"$server" --help >/tmp/server-help 2>&1 || fail 'server --help'
+"$server" --help >/test/server-help 2>&1 || fail 'server --help'
 ls -lh "$server" >/dev/null || fail 'server binary listing'
 file "$server" >/dev/null || fail 'server binary info'
-cp "$server" "/tmp/${project}-renamed"
-chmod +x "/tmp/${project}-renamed"
-"/tmp/${project}-renamed" --help >/tmp/renamed-help 2>&1 || fail 'renamed server --help'
-grep -F "${project}-renamed" /tmp/renamed-help >/dev/null || fail 'renamed binary help uses runtime name'
+cp "$server" "/test/${project}-renamed"
+chmod +x "/test/${project}-renamed"
+"/test/${project}-renamed" --help >/test/renamed-help 2>&1 || fail 'renamed server --help'
+grep -F "${project}-renamed" /test/renamed-help >/dev/null || fail 'renamed binary help uses runtime name'
 if [ -x "$client" ]; then
   "$client" --version || fail 'client --version'
-  "$client" --help >/tmp/client-help 2>&1 || fail 'client --help'
+  "$client" --help >/test/client-help 2>&1 || fail 'client --help'
   ls -lh "$client" >/dev/null || fail 'client binary listing'
   file "$client" >/dev/null || fail 'client binary info'
-  cp "$client" "/tmp/${project}-cli-renamed"
-  chmod +x "/tmp/${project}-cli-renamed"
-  "/tmp/${project}-cli-renamed" --help >/tmp/renamed-client-help 2>&1 || fail 'renamed client --help'
-  grep -F "${project}-cli-renamed" /tmp/renamed-client-help >/dev/null || fail 'renamed client help uses runtime name'
+  cp "$client" "/test/${project}-cli-renamed"
+  chmod +x "/test/${project}-cli-renamed"
+  "/test/${project}-cli-renamed" --help >/test/renamed-client-help 2>&1 || fail 'renamed client --help'
+  grep -F "${project}-cli-renamed" /test/renamed-client-help >/dev/null || fail 'renamed client help uses runtime name'
 fi
 echo 'Starting the server for HTTP checks...'
-"$server" --config /config/quotes --data /data/quotes --cache /cache/quotes --log /log/quotes --address 127.0.0.1 --port 64580 >/tmp/server.log 2>&1 &
+"$server" --config /config/quotes --data /data/quotes --cache /cache/quotes --log /log/quotes --address 127.0.0.1 --port 64580 >/test/server.log 2>&1 &
 pid=$!
 cleanup_server() {
   kill -TERM "$pid" >/dev/null 2>&1 || true
@@ -117,7 +123,7 @@ trap cleanup_server EXIT INT TERM
 ready=0
 i=0
 while [ "$i" -lt 30 ]; do
-  if curl -q -LSsf http://127.0.0.1:64580/api/v1/server/healthz >/tmp/health.json; then ready=1; break; fi
+  if curl -q -LSsf http://127.0.0.1:64580/api/v1/server/healthz >/test/health.json; then ready=1; break; fi
   sleep 1
   i=$((i + 1))
 done
@@ -129,32 +135,32 @@ if [ -r "$secret_file" ]; then
   [ -n "$token" ] || fail 'operator token generated in secrets.yml'
   [ "$(stat -c '%a' "$secret_file")" = 600 ] || fail 'secrets.yml has mode 0600'
   umask 077
-  printf 'header = "Authorization: Bearer %s"\n' "$token" >/tmp/mcp-auth.curl
+  printf 'header = "Authorization: Bearer %s"\n' "$token" >/test/mcp-auth.curl
   umask 022
   mcp_body='{"jsonrpc":"2.0","id":1,"method":"tools/list","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}'
   mcp_url=http://127.0.0.1:64580/api/v1/server/mcp
-  curl -q -LSsf --config /tmp/mcp-auth.curl -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' -d "$mcp_body" "$mcp_url" >/tmp/mcp-auth.json || fail 'operator token accepted by MCP'
-  grep -F 'quotes_list' /tmp/mcp-auth.json >/dev/null || fail 'MCP tool list returned'
+  curl -q -LSsf --config /test/mcp-auth.curl -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' -d "$mcp_body" "$mcp_url" >/test/mcp-auth.json || fail 'operator token accepted by MCP'
+  grep -F 'quotes_list' /test/mcp-auth.json >/dev/null || fail 'MCP tool list returned'
   if curl -q -LSsf -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' -d "$mcp_body" "$mcp_url" >/dev/null 2>&1; then
     fail 'MCP rejected missing bearer token'
   fi
-  printf 'header = "Authorization: Bearer invalid-token"\n' >/tmp/mcp-invalid.curl
-  if curl -q -LSsf --config /tmp/mcp-invalid.curl -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' -d "$mcp_body" "$mcp_url" >/dev/null 2>&1; then
+  printf 'header = "Authorization: Bearer invalid-token"\n' >/test/mcp-invalid.curl
+  if curl -q -LSsf --config /test/mcp-invalid.curl -H 'Content-Type: application/json' -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' -d "$mcp_body" "$mcp_url" >/dev/null 2>&1; then
     fail 'MCP rejected invalid bearer token'
   fi
   unset token
-  rm -f /tmp/mcp-auth.curl /tmp/mcp-invalid.curl
+  rm -- /test/mcp-auth.curl /test/mcp-invalid.curl
 else
   fail 'secrets.yml created at the platform configuration path'
 fi
 echo 'Checking health, API, and server-rendered pages...'
-curl -q -LSsf http://127.0.0.1:64580/api/v1/server/healthz.txt >/tmp/health.txt || fail 'health text route'
+curl -q -LSsf http://127.0.0.1:64580/api/v1/server/healthz.txt >/test/health.txt || fail 'health text route'
 curl -q -LSsf -H 'Accept: application/json' http://127.0.0.1:64580/server/healthz >/dev/null || fail 'health JSON negotiation'
 curl -q -LSsf -H 'Accept: text/plain' http://127.0.0.1:64580/server/healthz >/dev/null || fail 'health text negotiation'
-curl -q -LSsf -H 'Accept: text/html' http://127.0.0.1:64580/server/healthz >/tmp/health.html || fail 'health HTML negotiation'
-grep -F '<html' /tmp/health.html >/dev/null || fail 'health HTML document'
-curl -q -LSsf -H 'Accept: text/html' http://127.0.0.1:64580/ >/tmp/home.html || fail 'browser home response'
-grep -F 'Quotes' /tmp/home.html >/dev/null || fail 'server-rendered home content'
+curl -q -LSsf -H 'Accept: text/html' http://127.0.0.1:64580/server/healthz >/test/health.html || fail 'health HTML negotiation'
+grep -F '<html' /test/health.html >/dev/null || fail 'health HTML document'
+curl -q -LSsf -H 'Accept: text/html' http://127.0.0.1:64580/ >/test/home.html || fail 'browser home response'
+grep -F 'Quotes' /test/home.html >/dev/null || fail 'server-rendered home content'
 for path in /random /quotes/1 /server/about /server/help /server/help/mcp /server/dpo /server/security /server/privacy /server/terms /server/preferences /server/preferences/sync /server/security/policy /server/security/thanks /server/docs/swagger /server/docs/graphql; do
   curl -q -LSsf "http://127.0.0.1:64580$path" >/dev/null || fail "page $path"
 done
@@ -172,11 +178,11 @@ curl -q -LSsf http://127.0.0.1:64580/api/v1/server/preferences >/dev/null || fai
 curl -q -LSsf http://127.0.0.1:64580/api/v1/server/preferences/sync >/dev/null || fail 'preference sync API'
 curl -q -LSsf -H 'Content-Type: application/json' -d '{"query":"{ randomQuote { id quote category } }"}' http://127.0.0.1:64580/api/v1/server/graphql >/dev/null || fail 'GraphQL API'
 if [ -x "$client" ]; then
-  "$client" --server http://127.0.0.1:64580 categories >/tmp/cli-categories || fail 'CLI categories against running server'
-  "$client" --server http://127.0.0.1:64580 random --category programming >/tmp/cli-random || fail 'CLI random against running server'
+  "$client" --server http://127.0.0.1:64580 categories >/test/cli-categories || fail 'CLI categories against running server'
+  "$client" --server http://127.0.0.1:64580 random --category programming >/test/cli-random || fail 'CLI random against running server'
 fi
 echo 'Checking rate limiting and Retry-After...'
-rate_headers=/tmp/rate-limit.headers
+rate_headers=/test/rate-limit.headers
 rate_hit=0
 for i in $(seq 1 300); do
   code=$(curl -q -LSs -D "$rate_headers" -o /dev/null -w '%{http_code}' http://127.0.0.1:64580/api/v1/categories)
@@ -190,16 +196,16 @@ if [ "$rate_hit" -ne 1 ]; then
 elif ! grep -Eiq '^Retry-After:[[:space:]]*[1-9][0-9]*' "$rate_headers"; then
   fail 'rate-limit response includes a positive Retry-After header'
 fi
-rm -f "$rate_headers"
+rm -- "$rate_headers"
 cleanup_server
 trap - EXIT INT TERM
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed" >&2
   echo 'Server log:' >&2
-  sed -E 's/(Operator token \(save this now\): ).*/\1[REDACTED]/' /tmp/server.log >&2 || true
+  sed -E 's/(Operator token \(save this now\): ).*/\1[REDACTED]/' /test/server.log >&2 || true
   find /log -type f -name '*.log' -exec grep -H 'security.rate_limit_exceeded' {} \; >&2 || true
   echo 'Last health response:' >&2
-  cat /tmp/health.json >&2 || true
+  cat /test/health.json >&2 || true
   echo 'Runtime files:' >&2
   find /config /data /cache /log -maxdepth 4 -type f -printf '%m %p\n' >&2 2>/dev/null || true
   exit 1

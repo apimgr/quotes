@@ -4,6 +4,8 @@ env:
   PROJECT_NAME: quotes
   PROJECT_ORG: apimgr
   INTERNAL_NAME: quotes
+  GOMODCACHE: /usr/local/share/go/pkg/mod
+  GOCACHE: /usr/local/share/go/cache
 
 on:
   push:
@@ -50,12 +52,14 @@ jobs:
     env:
       CGO_ENABLED: "0"
       GOFLAGS: -buildvcs=false
+      TMPDIR: /tmp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run tests with coverage
         run: |
-          mkdir -p "/tmp/${PROJECT_ORG}"
-          COVDIR=$(mktemp -d "/tmp/${PROJECT_ORG}/${INTERNAL_NAME}-XXXXXX")
+          PROJECT_TMP_DIR="${TMPDIR:-$HOME/.local/tmp}/${PROJECT_ORG}/${INTERNAL_NAME}"
+          mkdir -p "$PROJECT_TMP_DIR/runs" "$PROJECT_TMP_DIR/go/mod" "$PROJECT_TMP_DIR/go/build"
+          COVDIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/${INTERNAL_NAME}-XXXXXX")
           echo "COVDIR=$COVDIR" >> "$FORGEJO_ENV"
           COVDATA="$COVDIR/data"
           mkdir -p "$COVDATA"
@@ -67,6 +71,12 @@ jobs:
         run: |
           PCT=$(go tool cover -func="$COVDIR/coverage.out" | awk '/^total:/ {gsub("%","",$3); print int($3)}')
           if [ "$PCT" -lt 60 ]; then echo "coverage ${PCT}% is below 60%"; exit 1; fi
+      - name: Remove coverage run data
+        if: always()
+        run: |
+          if [ -n "${COVDIR:-}" ] && [ -d "$COVDIR" ]; then
+            rm -r -- "$COVDIR"
+          fi
 
   build:
     if: forgejo.event_name != 'schedule'

@@ -1,21 +1,28 @@
 def buildTarget(String goos, String goarch, String extension, String stashName) {
-    def clientArtifacts = goos == 'freebsd' ? "quotes-cli-${goos}-${goarch}${extension}" : "quotes-cli-${goos}-${goarch}${extension},quotes-cli-gui-${goos}-${goarch}${extension}"
+    def releaseFiles = ["${BINDIR}/quotes-${goos}-${goarch}${extension}", "${BINDIR}/quotes-cli-${goos}-${goarch}${extension}"]
+    if (goos != 'freebsd') {
+        releaseFiles << "${BINDIR}/quotes-cli-gui-${goos}-${goarch}${extension}"
+    }
     withEnv(["GOOS=${goos}", "GOARCH=${goarch}", "BINARY_EXT=${extension}"]) {
+        sh 'mkdir -p "${PROJECT_TMP_DIR}/go/release" "${BINDIR}"'
         sh '''
             docker run --rm \
                 --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
                 -v "${WORKSPACE}:/app" \
+                -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \
                 -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" \
                 -v "${GO_BUILD}:/usr/local/share/go/cache" \
                 -w /app \
                 -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false \
-                -e PROJECT_NAME -e GOOS -e GOARCH -e BINARY_EXT -e LDFLAGS \
+                -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
+                -e PROJECT_TMP_DIR -e PROJECT_NAME -e GOOS -e GOARCH -e BINARY_EXT -e LDFLAGS \
                 casjaysdev/go:latest sh -c '\
-                    go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_NAME-$GOOS-$GOARCH$BINARY_EXT" ./src && \
-                    go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_NAME-cli-$GOOS-$GOARCH$BINARY_EXT" ./src/client && \
-                    if [ "$GOOS" != freebsd ]; then go build -trimpath -tags gui -ldflags "$LDFLAGS" -o "$PROJECT_NAME-cli-gui-$GOOS-$GOARCH$BINARY_EXT" ./src/client; fi'
+                    go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_TMP_DIR/go/release/$PROJECT_NAME-$GOOS-$GOARCH$BINARY_EXT" ./src && \
+                    go build -trimpath -ldflags "$LDFLAGS" -o "$PROJECT_TMP_DIR/go/release/$PROJECT_NAME-cli-$GOOS-$GOARCH$BINARY_EXT" ./src/client && \
+                    if [ "$GOOS" != freebsd ]; then go build -trimpath -tags gui -ldflags "$LDFLAGS" -o "$PROJECT_TMP_DIR/go/release/$PROJECT_NAME-cli-gui-$GOOS-$GOARCH$BINARY_EXT" ./src/client; fi'
         '''
-        stash name: stashName, includes: "quotes-${goos}-${goarch}${extension},${clientArtifacts}"
+        sh "set -e; cp \"${PROJECT_TMP_DIR}/go/release/quotes-${goos}-${goarch}${extension}\" \"${BINDIR}/\"; cp \"${PROJECT_TMP_DIR}/go/release/quotes-cli-${goos}-${goarch}${extension}\" \"${BINDIR}/\"; " + (goos == 'freebsd' ? '' : "cp \"${PROJECT_TMP_DIR}/go/release/quotes-cli-gui-${goos}-${goarch}${extension}\" \"${BINDIR}/\"")
+        stash name: stashName, includes: releaseFiles.join(',')
     }
 }
 
@@ -39,10 +46,11 @@ pipeline {
         GIT_FQDN = 'github.com'
         GIT_TOKEN = credentials('github-token')
         REGISTRY = "ghcr.io/${PROJECT_ORG}/${INTERNAL_NAME}"
-        GO_CACHE = "${JENKINS_HOME}/cache/${PROJECT_ORG}/${PROJECT_NAME}/go-mod"
-        GO_BUILD = "${JENKINS_HOME}/cache/${PROJECT_ORG}/${PROJECT_NAME}/go-build"
+        PROJECT_TMP_DIR = "${env.TMPDIR ?: env.HOME + '/.local/tmp'}/${PROJECT_ORG}/${INTERNAL_NAME}"
+        GO_CACHE = "${PROJECT_TMP_DIR}/go/mod"
+        GO_BUILD = "${PROJECT_TMP_DIR}/go/build"
         BINDIR = 'binaries'
-        RELDIR = 'releases'
+        RELDIR = 'binaries'
     }
 
     stages {
@@ -69,7 +77,7 @@ pipeline {
                     env.OFFICIAL_SITE = fileExists('site.txt') ? readFile('site.txt').trim() : (env.OFFICIAL_SITE ?: '')
                     env.LDFLAGS = "-s -w -X main.Version=${env.VERSION} -X main.CommitID=${env.COMMIT_ID} -X main.BuildEpoch=${env.BUILD_EPOCH} -X main.OfficialSite=${env.OFFICIAL_SITE}"
                 }
-                sh 'mkdir -p "${GO_CACHE}" "${GO_BUILD}"'
+                sh 'mkdir -p "${PROJECT_TMP_DIR}/runs" "${GO_CACHE}" "${GO_BUILD}" "${PROJECT_TMP_DIR}/go/bin" "${PROJECT_TMP_DIR}/go/release"'
                 echo "Build type: ${BUILD_TYPE}; version: ${VERSION}"
             }
         }
@@ -117,8 +125,11 @@ pipeline {
                 sh '''
                     docker run --rm \
                         --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+                        -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \
+                        -v "${PROJECT_TMP_DIR}:/tmp/${PROJECT_ORG}/${INTERNAL_NAME}" \
                         -v "${WORKSPACE}:/app" -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" \
                         -v "${GO_BUILD}:/usr/local/share/go/cache" -w /app \
+                        -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
                         casjaysdev/go:latest sh -c 'go vet ./... && staticcheck ./...'
                 '''
             }
@@ -130,13 +141,16 @@ pipeline {
                 sh '''
                     docker run --rm \
                         --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+                        -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \
                         -v "${WORKSPACE}:/app" -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" \
                         -v "${GO_BUILD}:/usr/local/share/go/cache" -w /app \
-                        -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e PROJECT_ORG -e INTERNAL_NAME \
+                        -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false \
+                        -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
+                        -e PROJECT_TMP_DIR -e PROJECT_ORG -e INTERNAL_NAME \
+                        -e TMPDIR="/tmp/${PROJECT_ORG}/${INTERNAL_NAME}/runs" \
                         casjaysdev/go:latest sh -c '\
-                            mkdir -p "/tmp/${PROJECT_ORG}"; \
-                            COVDIR=$(mktemp -d "/tmp/${PROJECT_ORG}/${INTERNAL_NAME}-XXXXXX"); \
-                            trap "rm -rf \$COVDIR" EXIT; \
+                            COVDIR=$(mktemp -d "$TMPDIR/${INTERNAL_NAME}-XXXXXX"); \
+                            trap "rm -r -- \$COVDIR" EXIT; \
                             mkdir -p "\$COVDIR/data"; \
                             chmod 0711 "\$COVDIR"; \
                             go vet ./... && TMPDIR="\$COVDIR" go test -cover ./... -args -test.gocoverdir="\$COVDIR/data" && \
@@ -194,8 +208,10 @@ pipeline {
                         sh '''
                             docker run --rm \
                                 --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+                                -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \
                                 -v "${WORKSPACE}:/app" -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" \
                                 -v "${GO_BUILD}:/usr/local/share/go/cache" -w /app \
+                                -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
                                 casjaysdev/go:latest govulncheck ./...
                         '''
                     }
@@ -206,8 +222,11 @@ pipeline {
                         sh '''
                             docker run --rm \\
                                 --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \\
+                                -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \\
                                 -v "${WORKSPACE}:/app" -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" \\
                                 -v "${GO_BUILD}:/usr/local/share/go/cache" -w /app \\
+                                -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \\
+                                -e PROJECT_TMP_DIR \\
                                 casjaysdev/go:latest \\
                                 bash scripts/verify-licenses.sh
                         '''
@@ -237,20 +256,22 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
-                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
-                    cp ${PROJECT_NAME}-* "${RELDIR}/"
                     tar --exclude='.git' --exclude='.github' --exclude='.gitea' --exclude='.forgejo' --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' -czf "${RELDIR}/${PROJECT_NAME}-${VERSION}-source.tar.gz" .
                     docker run --rm --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
-                        -v "${WORKSPACE}:/app" -w /app -e GOFLAGS=-buildvcs=false \
+                        -v "${WORKSPACE}:/app" -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \
+                        -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" -v "${GO_BUILD}:/usr/local/share/go/cache" \
+                        -w /app -e GOFLAGS=-buildvcs=false \
+                        -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
+                        -e PROJECT_TMP_DIR -e TMPDIR="${PROJECT_TMP_DIR}/runs" \
                         casjaysdev/go:latest cyclonedx-gomod mod -json -output "${RELDIR}/${PROJECT_NAME}-${VERSION}-sbom.cdx.json"
                     cd "${RELDIR}"
                     FILES=$(find . -maxdepth 1 -type f -printf '%f\\n' | sort)
                     sha256sum $FILES > sha256.txt
                     sha512sum $FILES > sha512.txt
                 '''
-                archiveArtifacts artifacts: 'releases/*', fingerprint: true
+                archiveArtifacts artifacts: 'binaries/*', fingerprint: true
             }
         }
 
@@ -262,20 +283,22 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
-                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
-                    cp ${PROJECT_NAME}-* "${RELDIR}/"
                     tar --exclude='.git' --exclude='.github' --exclude='.gitea' --exclude='.forgejo' --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' -czf "${RELDIR}/${PROJECT_NAME}-${VERSION}-source.tar.gz" .
                     docker run --rm --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \\
-                        -v "${WORKSPACE}:/app" -w /app -e GOFLAGS=-buildvcs=false \\
+                        -v "${WORKSPACE}:/app" -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \\
+                        -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" -v "${GO_BUILD}:/usr/local/share/go/cache" \\
+                        -w /app -e GOFLAGS=-buildvcs=false \\
+                        -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \\
+                        -e PROJECT_TMP_DIR -e TMPDIR="${PROJECT_TMP_DIR}/runs" \\
                         casjaysdev/go:latest cyclonedx-gomod mod -json -output "${RELDIR}/${PROJECT_NAME}-${VERSION}-sbom.cdx.json"
                     cd "${RELDIR}"
                     FILES=$(find . -maxdepth 1 -type f -printf '%f\\n' | sort)
                     sha256sum $FILES > sha256.txt
                     sha512sum $FILES > sha512.txt
                 '''
-                archiveArtifacts artifacts: 'releases/*', fingerprint: true
+                archiveArtifacts artifacts: 'binaries/*', fingerprint: true
             }
         }
 
@@ -296,20 +319,22 @@ pipeline {
                     ['linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64', 'windows-amd64', 'windows-arm64', 'freebsd-amd64', 'freebsd-arm64'].each { target -> unstash(target) }
                 }
                 sh '''
-                    rm -rf -- "${RELDIR:?}"
                     mkdir -p "${RELDIR}"
                     printf '%s\\n' "${VERSION}" > "${RELDIR}/version.txt"
-                    cp ${PROJECT_NAME}-* "${RELDIR}/"
                     tar --exclude='.git' --exclude='.github' --exclude='.gitea' --exclude='.forgejo' --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' -czf "${RELDIR}/${PROJECT_NAME}-${VERSION}-source.tar.gz" .
                     docker run --rm --name "quotes-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \\
-                        -v "${WORKSPACE}:/app" -w /app -e GOFLAGS=-buildvcs=false \\
+                        -v "${WORKSPACE}:/app" -v "${PROJECT_TMP_DIR}:${PROJECT_TMP_DIR}" \\
+                        -v "${GO_CACHE}:/usr/local/share/go/pkg/mod" -v "${GO_BUILD}:/usr/local/share/go/cache" \\
+                        -w /app -e GOFLAGS=-buildvcs=false \\
+                        -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \\
+                        -e PROJECT_TMP_DIR -e TMPDIR="${PROJECT_TMP_DIR}/runs" \\
                         casjaysdev/go:latest cyclonedx-gomod mod -json -output "${RELDIR}/${PROJECT_NAME}-${VERSION}-sbom.cdx.json"
                     cd "${RELDIR}"
                     FILES=$(find . -maxdepth 1 -type f -printf '%f\\n' | sort)
                     sha256sum $FILES > sha256.txt
                     sha512sum $FILES > sha512.txt
                 '''
-                archiveArtifacts artifacts: 'releases/*', fingerprint: true
+                archiveArtifacts artifacts: 'binaries/*', fingerprint: true
             }
         }
 
@@ -431,6 +456,12 @@ pipeline {
                 """
                 sh "sh scripts/check-image.sh '${REGISTRY}:devel'"
             }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
         }
     }
 }

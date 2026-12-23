@@ -8,11 +8,14 @@ project_dir=$(git rev-parse --show-toplevel 2>/dev/null) || {
 }
 cd "$project_dir"
 
-project_name=$(basename "$project_dir")
-project_org=$(git remote get-url origin 2>/dev/null | sed -E 's|.*/([^/]+)/[^/]+(\.git)?$|\1|')
+project_name=$(sed -n 's/^project_name:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')
+project_org=$(sed -n 's/^project_org:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')
+project_name=${project_name:-$(basename "$project_dir")}
+project_org=${project_org:-$(git remote get-url origin 2>/dev/null | sed -E 's|.*/([^/]+)/[^/]+(\.git)?$|\1|')}
 project_org=${project_org:-$(basename "$(dirname "$project_dir")")}
 commit_id=$(git -C "$project_dir" rev-parse --short=7 HEAD)
-internal_name=${INTERNAL_NAME:-$project_name}
+internal_name=${INTERNAL_NAME:-$(sed -n 's/^internal_name:[[:space:]]*//p' "$project_dir/IDEA.md" 2>/dev/null | head -n1 | tr -d '[:space:]')}
+internal_name=${internal_name:-$project_name}
 internal_org=${INTERNAL_ORG:-$project_org}
 mode=${1:-all}
 case "$mode" in
@@ -35,15 +38,15 @@ if ! timeout 15 incus info >/dev/null 2>&1; then
   exit 69
 fi
 
-temp_root=${TMPDIR:-/tmp}/$project_org
-mkdir -p "$temp_root"
-task_dir=$(mktemp -d "$temp_root/${internal_name}-XXXXXX")
+project_tmp_dir=${TMPDIR:-$HOME/.local/tmp}/$project_org/$internal_name
+mkdir -p "$project_tmp_dir/runs" "$project_tmp_dir/go/mod" "$project_tmp_dir/go/build"
+task_dir=$(mktemp -d "$project_tmp_dir/runs/${internal_name}-XXXXXX")
 chmod 0700 "$task_dir"
 bin_dir=${BINDIR:-$task_dir/binaries}
 case "$bin_dir" in /*) ;; *) bin_dir="$project_dir/$bin_dir" ;; esac
 mkdir -p "$bin_dir"
-go_cache=${GO_CACHE:-$task_dir/go/pkg/mod}
-go_build=${GO_BUILD:-$task_dir/go/build}
+go_cache=${GO_CACHE:-$project_tmp_dir/go/mod}
+go_build=${GO_BUILD:-$project_tmp_dir/go/build}
 mkdir -p "$go_cache" "$go_build/xdg" "$go_build/tmp"
 
 suffix=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
@@ -61,7 +64,7 @@ cleanup() {
   for container in "${containers[@]}"; do
     timeout "$incus_op_timeout" incus delete --force "$container" >/dev/null 2>&1 || true
   done
-  rm -rf -- "$task_dir"
+  rm -r -- "$task_dir"
   if timeout 30 incus list "^${container_prefix}-" --format csv -c n 2>/dev/null | grep -q .; then
     echo "ERROR: Incus instances remain with prefix ${container_prefix}-" >&2
     return 1
@@ -82,6 +85,7 @@ docker run --rm --no-healthcheck --name "${project_name}-${suffix}" \
   -v "$project_dir:/app" -v "$bin_dir:/buildout" \
   -v "$go_cache:/usr/local/share/go/pkg/mod" -v "$go_build:/usr/local/share/go/cache" \
   -w /app -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false \
+  -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
   -e XDG_CACHE_HOME=/usr/local/share/go/cache/xdg -e GOTMPDIR=/usr/local/share/go/cache/tmp \
   -e BUILD_GCFLAGS='all=-N -l' -e BUILD_LDFLAGS="$build_ldflags" \
   -e PROJECT_NAME="$project_name" \

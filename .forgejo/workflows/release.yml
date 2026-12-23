@@ -14,6 +14,8 @@ concurrency:
 
 env:
   PROJECT_NAME: quotes
+  GOMODCACHE: /usr/local/share/go/pkg/mod
+  GOCACHE: /usr/local/share/go/cache
 
 jobs:
   build:

@@ -84,10 +84,11 @@ fi
 
 printf 'All detected licenses are compatible.\n'
 
-mkdir -p "${TMPDIR:-/tmp}/${PROJECT_ORG}"
+PROJECT_TMP_DIR="${TMPDIR:-$HOME/.local/tmp}/${PROJECT_ORG}/${INTERNAL_NAME}"
+mkdir -p "$PROJECT_TMP_DIR/runs"
 umask 077
-LICDIR=$(mktemp -d "${TMPDIR:-/tmp}/${PROJECT_ORG}/${INTERNAL_NAME}-XXXXXX")
-trap 'rm -rf "$LICDIR"' EXIT
+LICDIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/${INTERNAL_NAME}-XXXXXX")
+trap 'rm -r -- "$LICDIR"' EXIT
 
 scan_licenses | sort -u >"${LICDIR}/licenses.csv"
 awk 'NF && $1 !~ /^#/ { print $1 "," $2 }' .github/license-overrides.txt 2>/dev/null >>"${LICDIR}/licenses.csv" || true

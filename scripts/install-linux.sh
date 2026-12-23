@@ -29,6 +29,7 @@ set -eo pipefail
 
 PROJECT_NAME="quotes"
 PROJECT_ORG="apimgr"
+INTERNAL_NAME="quotes"
 RELEASE_URL="https://github.com/${PROJECT_ORG}/${PROJECT_NAME}/releases/latest/download"
 ARCH=""
 BIN_DIR=""
@@ -84,11 +85,11 @@ else
   BIN_DIR="${HOME}/.local/bin"
 fi
 
-TEMP_ROOT="${TMPDIR:-/tmp}/${PROJECT_ORG}"
-mkdir -p "$TEMP_ROOT"
+PROJECT_TMP_DIR="${TMPDIR:-$HOME/.local/tmp}/${PROJECT_ORG}/${INTERNAL_NAME}"
+mkdir -p "$PROJECT_TMP_DIR/runs"
 umask 077
-INSTALL_TMP=$(mktemp -d "${TEMP_ROOT}/${PROJECT_NAME}-install-XXXXXX")
-trap 'rm -rf "$INSTALL_TMP"' EXIT
+INSTALL_TMP=$(mktemp -d "$PROJECT_TMP_DIR/runs/${INTERNAL_NAME}-XXXXXX")
+trap 'rm -r -- "$INSTALL_TMP"' EXIT
 
 ASSET="${PROJECT_NAME}-linux-${ARCH}"
 __download "$ASSET" "${INSTALL_TMP}/${ASSET}"

@@ -22,6 +22,8 @@ permissions:
 
 env:
   PROJECT_NAME: quotes
+  GOMODCACHE: /usr/local/share/go/pkg/mod
+  GOCACHE: /usr/local/share/go/cache
 
 jobs:
   # Compute VERSION once — matrix legs must never each compute their own value.
