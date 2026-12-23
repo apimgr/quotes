@@ -402,7 +402,52 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `i2p.bootstrap_timeout` | `int` | `300` |
 | `scheduler.timezone` | `string` | `America/New_York` |
 | `scheduler.catch_up_window` | `string` | `1h` |
-| `scheduler.tasks` | `map[string]config.SchedulerTaskConfig` | `18 item(s)` |
+| `scheduler.ssl_renewal.enabled` | `bool` | `true` |
+| `scheduler.ssl_renewal.schedule` | `string` | `0 3 * * *` |
+| `scheduler.geoip_update.enabled` | `bool` | `true` |
+| `scheduler.geoip_update.schedule` | `string` | `0 3 * * 0` |
+| `scheduler.geoip_update.retry_on_fail` | `bool` | `true` |
+| `scheduler.geoip_update.retry_delay` | `string` | `1h` |
+| `scheduler.blocklist_update.enabled` | `bool` | `true` |
+| `scheduler.blocklist_update.schedule` | `string` | `0 4 * * *` |
+| `scheduler.blocklist_update.retry_on_fail` | `bool` | `true` |
+| `scheduler.blocklist_update.retry_delay` | `string` | `1h` |
+| `scheduler.cve_update.enabled` | `bool` | `true` |
+| `scheduler.cve_update.schedule` | `string` | `0 5 * * *` |
+| `scheduler.cve_update.retry_on_fail` | `bool` | `true` |
+| `scheduler.cve_update.retry_delay` | `string` | `5m` |
+| `scheduler.cookie_key_rotation.enabled` | `bool` | `true` |
+| `scheduler.cookie_key_rotation.schedule` | `string` | `20 3 * * *` |
+| `scheduler.update_check.enabled` | `bool` | `true` |
+| `scheduler.update_check.schedule` | `string` | `0 6 * * *` |
+| `scheduler.token_cleanup.enabled` | `bool` | `true` |
+| `scheduler.token_cleanup.schedule` | `string` | `@every 15m` |
+| `scheduler.public_ip_refresh.enabled` | `bool` | `true` |
+| `scheduler.public_ip_refresh.schedule` | `string` | `@every 12h` |
+| `scheduler.keyserver_retry.enabled` | `bool` | `true` |
+| `scheduler.keyserver_retry.schedule` | `string` | `@every 15m` |
+| `scheduler.log_rotation.enabled` | `bool` | `true` |
+| `scheduler.log_rotation.schedule` | `string` | `0 0 * * *` |
+| `scheduler.backup_daily.enabled` | `bool` | `true` |
+| `scheduler.backup_daily.schedule` | `string` | `0 2 * * *` |
+| `scheduler.backup_hourly.enabled` | `bool` | `false` |
+| `scheduler.backup_hourly.schedule` | `string` | `@hourly` |
+| `scheduler.disk_check.enabled` | `bool` | `true` |
+| `scheduler.disk_check.schedule` | `string` | `@every 5m` |
+| `scheduler.database_check.enabled` | `bool` | `true` |
+| `scheduler.database_check.schedule` | `string` | `@every 1m` |
+| `scheduler.security_cleanup.enabled` | `bool` | `true` |
+| `scheduler.security_cleanup.schedule` | `string` | `30 3 * * *` |
+| `scheduler.ip_block_cleanup.enabled` | `bool` | `true` |
+| `scheduler.ip_block_cleanup.schedule` | `string` | `@every 1m` |
+| `scheduler.healthcheck_self.enabled` | `bool` | `true` |
+| `scheduler.healthcheck_self.schedule` | `string` | `@every 5m` |
+| `scheduler.health_probe.enabled` | `bool` | `true` |
+| `scheduler.health_probe.schedule` | `string` | `@every 30s` |
+| `scheduler.tor_health.enabled` | `bool` | `true` |
+| `scheduler.tor_health.schedule` | `string` | `@every 10m` |
+| `scheduler.i2p_health.enabled` | `bool` | `true` |
+| `scheduler.i2p_health.schedule` | `string` | `@every 10m` |
 | `logs.level` | `string` | `empty` |
 | `logs.defaults.custom` | `string` | `empty` |
 | `logs.defaults.rotate` | `string` | `weekly,50MB` |
@@ -490,6 +535,7 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `web.llms.include_schemas` | `bool` | `false` |
 | `web.llms.custom_sections` | `[]config.LLMSCustomSection` | `empty` |
 | `web.security.admin` | `string` | `empty` |
+| `web.cors` | `string` | `*` |
 | `web.security.cors` | `string` | `empty` |
 | `web.security.report_url` | `string` | `https://github.com/apimgr/quotes/security/advisories/new` |
 | `web.security.publish_pgp_key` | `bool` | `false` |
@@ -511,6 +557,6 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `web-security.expires` | `string` | `empty` |
 | `web-security.policy` | `string` | `empty` |
 
-The enabled `scheduler.tasks.public_ip_refresh` task runs at startup and every 12 hours by default. It tries the configured external address services for IPv4 and IPv6; when external IPv6 lookup fails, the first global unicast IPv6 interface address is used.
+The enabled `scheduler.public_ip_refresh` task runs at startup and every 12 hours by default. It tries the configured external address services for IPv4 and IPv6; when external IPv6 lookup fails, the first global unicast IPv6 interface address is used. Scheduler task settings are direct keys under `scheduler`, such as `scheduler.public_ip_refresh.schedule`.
 
-`web-security.cors` controls the one CORS policy used by pages and API routes. The default `*` allows every origin without credentials. An empty value disables CORS headers. A comma-separated list may contain explicit HTTP(S) origins and the `fqdn` or `remote` keywords; list policies also add every `DOMAIN` host as an HTTPS origin and every host learned through a trusted proxy. Credentials are enabled only for a matching listed origin. For preflight requests, the server returns the methods registered for that route plus `OPTIONS`, allows the browser request headers documented in the server CORS policy, and returns `404` when the path has no route.
+`web.cors` is the canonical CORS setting for the one policy used by pages and API routes; `web.security.cors` and `web-security.cors` are accepted aliases. The default `*` allows every origin without credentials. An empty value disables CORS headers. A comma-separated list may contain explicit HTTP(S) origins and the `fqdn` or `remote` keywords; list policies also add every `DOMAIN` host as an HTTPS origin and every host learned through a trusted proxy. Credentials are enabled only for a matching listed origin. For preflight requests, the server returns the methods registered for that route plus `OPTIONS`, allows the browser request headers documented in the server CORS policy, and returns `404` when the path has no route.
