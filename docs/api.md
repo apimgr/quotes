@@ -1,6 +1,6 @@
 # API
 
-Quote reads are public and read-only. MCP and owner-token management require the credentials described below. REST success responses use `{ "ok": true, "data": ... }`; list responses also include `pagination` (`page`, `limit`, `total`, `pages`). Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. CORS allows public cross-origin quote access.
+Quote reads are public and read-only. MCP and owner-token management require the credentials described below. REST success responses use `{ "ok": true, "data": ... }`; list responses also include `pagination` (`page`, `limit`, `total`, `pages`). Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. CORS allows all origins by default without credentials; pages and API routes share the operator-configurable `web.cors` policy.
 
 ## REST routes
 

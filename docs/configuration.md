@@ -230,7 +230,7 @@ Email behavior and templates, scheduler tasks, GeoIP filtering, metrics endpoint
 
 ## Platform paths and operations
 
-Use the platform configuration, data, cache, log, and backup directories selected by the application. On Linux, privileged configuration is under `/etc/apimgr/quotes/` and user configuration under `~/.config/apimgr/quotes/`; on macOS, use `/Library/Application Support/apimgr/quotes/` or `~/Library/Application Support/apimgr/quotes/`; on Windows, use `%ProgramData%\apimgr\quotes\` or `%AppData%\apimgr\quotes\`; on BSD, use `/usr/local/etc/apimgr/quotes/` or `~/.config/apimgr/quotes/`. Container deployments use persistent mounts at `/config/quotes/` and `/data/quotes/`; do not assume container paths exist on a native system.
+Use the platform configuration, data, cache, log, and backup directories selected by the application. On Linux, privileged configuration is under `/etc/apimgr/quotes/` and user configuration under `~/.config/apimgr/quotes/`; on macOS, use `/Library/Application Support/apimgr/quotes/` or `~/Library/Application Support/apimgr/quotes/`; on Windows, privileged configuration is under `%ProgramData%\apimgr\quotes\config\` and user configuration under `%AppData%\apimgr\quotes\`; on BSD, use `/usr/local/etc/apimgr/quotes/` or `~/.config/apimgr/quotes/`. Container deployments use persistent mounts at `/config/quotes/` and `/data/quotes/`, with SQLite stored under `/data/db/sqlite/`; do not assume container paths exist on a native system.
 
 The built-in scheduler persists state in the configured database; do not use cron or an external scheduler. Maintenance commands require operator authorization where specified. The server has no web panel for changing configuration: edit the files and let the watcher reload supported settings. Listener address, port, daemonization, and PID-file changes require a restart.
 
@@ -402,7 +402,7 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `i2p.bootstrap_timeout` | `int` | `300` |
 | `scheduler.timezone` | `string` | `America/New_York` |
 | `scheduler.catch_up_window` | `string` | `1h` |
-| `scheduler.tasks` | `map[string]config.SchedulerTaskConfig` | `15 item(s)` |
+| `scheduler.tasks` | `map[string]config.SchedulerTaskConfig` | `18 item(s)` |
 | `logs.level` | `string` | `empty` |
 | `logs.defaults.custom` | `string` | `empty` |
 | `logs.defaults.rotate` | `string` | `weekly,50MB` |
@@ -510,3 +510,7 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `web-security.publish_pgp_key` | `bool` | `false` |
 | `web-security.expires` | `string` | `empty` |
 | `web-security.policy` | `string` | `empty` |
+
+The enabled `scheduler.tasks.public_ip_refresh` task runs at startup and every 12 hours by default. It tries the configured external address services for IPv4 and IPv6; when external IPv6 lookup fails, the first global unicast IPv6 interface address is used.
+
+`web-security.cors` controls the one CORS policy used by pages and API routes. The default `*` allows every origin without credentials. An empty value disables CORS headers. A comma-separated list may contain explicit HTTP(S) origins and the `fqdn` or `remote` keywords; list policies also add every `DOMAIN` host as an HTTPS origin and every host learned through a trusted proxy. Credentials are enabled only for a matching listed origin. For preflight requests, the server returns the methods registered for that route plus `OPTIONS`, allows the browser request headers documented in the server CORS policy, and returns `404` when the path has no route.
