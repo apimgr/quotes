@@ -99,7 +99,7 @@ quotes-cli --server https://YOUR_SERVER quote 42
 quotes-cli --server https://YOUR_SERVER list --author "Ada Lovelace"
 ```
 
-The client supports random quotes, category listing, quote lookup, and filtered, paginated listing. `--output` accepts `table`, `json`, or `plain`; `QUOTES_OUTPUT_FORMAT` and `output.format` set the default. See the [CLI guide](docs/cli.md) for display modes, shell integration, GUI artifacts, and configuration details.
+The client supports random quotes, category listing, quote lookup, and filtered, paginated listing. `--format` accepts `table`, `json`, or `plain`; `QUOTES_OUTPUT_FORMAT` and `output.format` set the default. See the [CLI guide](docs/cli.md) for display modes, shell integration, GUI artifacts, and configuration details.
 
 ## Configuration
 
