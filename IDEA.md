@@ -14,6 +14,7 @@ license: MIT
 binary: quotes
 client_binary: quotes-cli
 owner_token: quotes_owner_token_qwhzkfta
+coverage_minimum: 60
 
 ## Business logic
 
@@ -115,52 +116,23 @@ The quote retrieval path uses only the embedded catalog. Template-required opera
 
 ### API routes
 
-Project-defined quote routes are public and read-only. Template-defined pages and protocols follow AI.md PART 16 and are included here so the product surface remains explicit.
+Project-defined quote routes are public and read-only. Template routes are defined by AI.md and are not repeated here.
 
-| Method | Path | Auth | Purpose and request/response summary |
-|---|---|---|---|
-| GET | `/api/v1` | None | API identity, version, and category counts. |
-| GET | `/api/autodiscover` | None or bearer | Unversioned discovery envelope with server/API versions, public origins, exposed overlay addresses, and integrity-verified CLI release metadata. |
-| GET | `/cli/binaries/{filename}` | None, or bearer when configured | Streams a matching operator-provisioned, SHA-256-verified CLI release binary. |
-| GET | `/api/v1/categories` | None | Category names and counts. |
-| GET | `/api/v1/homepage` | None | Localized homepage data contract with the project title and description. |
-| GET | `/api/v1/quotes` | None | Paginated quotes; optional category, author, page, and limit. |
-| GET | `/api/v1/categories/{category}/quotes` | None | Paginated quotes within a category. |
-| GET | `/api/v1/quotes/random` | None | One random quote, optionally filtered by category. |
-| GET | `/api/v1/quotes/{id}` | None | One quote by global ID. |
-| GET | `/api/v1/server/{about,help,privacy,terms}` | None | Machine-readable page content. |
-| GET | `/api/v1/server/healthz` | None | Health status including database maintenance reason and self-healing retry state when recovery is in progress. |
-| GET | `/api/v1/server/auth/check` | Bearer token | Machine-only validation; returns `data.kind` as `operator` or `owner` without echoing or recording use of the token. |
-| GET | `/api/v1/server/swagger`, `/api/swagger` | None | OpenAPI document and direct alias. |
-| GET, POST | `/api/v1/server/graphql`, `/api/graphql` | None | Read-only GraphQL queries; GET accepts `query`, optional `variables`, and `operationName`. |
-| GET | `/api/healthz` | None | Health compatibility route. |
-| GET | `/api/v1/server/preferences` | None | Read browser preferences from cookies. |
-| GET | `/api/v1/server/preferences/sync` | None | Export browser preferences. |
-| POST | `/api/v1/server/preferences` | None | Apply validated browser preference values. |
-| GET | `/api/v1/server/preferences/sync/import` | None | Apply validated shared preference values. |
-| GET | `/api/v1/server/help/mcp` | None | MCP connection information. |
-| POST | `/api/v1/server/preferences/tokens/primary` | None unless a valid owner token is already supplied | Issue a primary owner token; rejects callers already presenting a valid owner credential. |
-| GET, POST | `/api/v1/server/preferences/tokens` | Primary owner token | List token metadata as `primary`, `linked`, and `max_linked`, or create a linked token with `name`, optional `scope` (`read` or `read-write`, default `read-write`), and optional `expires` or `expires_on`. |
-| POST | `/api/v1/server/preferences/tokens/{token_id}/{reveal,rotate}` | Primary owner token | Reveal or rotate a linked token; scope remains unchanged on rotation. |
-| PATCH, DELETE | `/api/v1/server/preferences/tokens/{token_id}` | Primary owner token | Rename/change expiry or revoke a linked token by its public UUIDv7 ID. Scope changes require revoke and recreation. |
-| POST | `/api/v1/server/preferences/tokens/primary/{reveal,rotate}` | Primary owner token | Reveal or rotate the primary token. |
-| DELETE | `/api/v1/server/preferences/tokens/primary` | Primary owner token | Revoke the primary token and delete the anonymous owner and its data. |
-| POST | `/api/v1/server/mcp`, `/api/mcp`, `/mcp` | Linked credential | Streamable HTTP access to quote tools. |
-| GET | `/api/v1/server/dpo` | None | Data-protection contact details. |
-| GET | `/api/v1/server/security` | None | Security reporting channels. |
-| GET | `/api/v1/server/security/policy` | None | Disclosure policy. |
-| GET | `/api/v1/server/security/thanks` | None | Security acknowledgments. |
-| POST | `/api/v1/server/reports/{name}` | None | Public browser CSP and network reports; accepts `application/csp-report` or `application/reports+json` and returns an empty 204 response. |
-| GET | `/server/metrics`, `/server/metrics/prometheus` | Prometheus metrics token | Internal Prometheus exposition. |
-| GET | `/server/metrics/grafana` | Grafana metrics token | Internal Grafana dashboard JSON. |
-| GET | `/server/metrics/loki` | Loki metrics token | Internal recent structured log streams. |
-| GET | `/api/v1/server/metrics`, `/api/v1/server/metrics/prometheus`, `/api/metrics`, `/api/metrics/prometheus` | Prometheus metrics token | Internal Prometheus aliases. |
-| GET | `/api/v1/server/metrics/grafana`, `/api/metrics/grafana` | Grafana metrics token | Internal Grafana dashboard aliases. |
-| GET | `/api/v1/server/metrics/loki`, `/api/metrics/loki` | Loki metrics token | Internal Loki stream aliases. |
-| GET | `/metrics`, `/metrics/prometheus` | Prometheus metrics token | Optional internal root aliases when enabled. |
-| GET | `/metrics/grafana` | Grafana metrics token | Optional internal root alias when enabled. |
-| GET | `/metrics/loki` | Loki metrics token | Optional internal root alias when enabled. |
-| GET, POST | `/api/v1/server/contact` | None | Report-form description and validated report submission. |
-| GET | `/server/security/report/{tracking_id}` | Report status token | Read the status, maintainer comment, and disclosure date for a submitted security report. |
+| Method | Path | Auth | GraphQL field | Purpose and request/response summary |
+|---|---|---|---|---|
+| GET | `/api/v1/categories` | None | `apiV1Categories` | Category names and counts. |
+| GET | `/api/v1/quotes` | None | `apiV1Quotes` | Paginated quotes; optional category, author, page, and limit. |
+| GET | `/api/v1/categories/{category}/quotes` | None | `apiV1CategoriesByCategoryQuotes` | Paginated quotes within a category. |
+| GET | `/api/v1/quotes/random` | None | `apiV1QuotesRandom` | One random quote, optionally filtered by category. |
+| GET | `/api/v1/quotes/{id}` | None | `apiV1QuotesById` | One quote by global ID. |
+
+### Page routes
+
+Project-defined page routes are separate from API routes. Template pages and browser-form routes are defined by AI.md.
+
+| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route |
+|---|---|---|---|---|---|---|
+| `/random` | GET | Random quote | None | Render a random project-owned quote. | N/A | N/A |
+| `/quotes/{id}` | GET | Quote detail | None | Render one quote by global ID. | N/A | N/A |
 
 The browser surface includes `/`, `/random`, `/quotes/{id}`, `/server/about`, `/server/privacy`, `/server/contact`, `/server/help`, `/server/help/mcp`, `/server/terms`, `/server/dpo`, `/server/security`, `/server/security/policy`, `/server/security/thanks`, `/server/security/report/{tracking_id}`, `/server/healthz`, `/server/preferences`, `/server/preferences/sync`, `/server/preferences/tokens`, `/server/docs/swagger`, and `/server/docs/graphql`. The security-report status page requires its status token. The debug-only `/debug/components` page is available only in debug mode. Optional pages disabled by configuration are not registered and return 404.

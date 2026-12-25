@@ -530,7 +530,7 @@ Metrics require per-service bearer tokens by default. Setting `metrics.auth.allo
 | `server.token` | `string` | `empty` |
 | `cli.binary_download.dir` | `string` | `{data_dir}/cli` |
 | `cli.binary_download.require_auth` | `bool` | `false` |
-| `data.cve.api_key` | `string` | `empty` |
+| `data.cve.source` | `string` | `https://nvd.nist.gov/feeds/json/cve/2.0` |
 | `web.llms.include_endpoints` | `bool` | `true` |
 | `web.llms.include_schemas` | `bool` | `false` |
 | `web.llms.custom_sections` | `[]config.LLMSCustomSection` | `empty` |

@@ -22,7 +22,7 @@ bash tests/incus.sh
 ```
 
 The documentation source is in `docs/`; its MkDocs configuration is at the
-repository root in `mkdocs.yml`. See the [development guide](https://apimgr-quotes.readthedocs.io/development/)
+repository root in `mkdocs.yml`. See the [development guide](../docs/development.md)
 for project workflows.
 
 ## Changes and review

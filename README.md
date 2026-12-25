@@ -1,6 +1,6 @@
 # Quotes
 
-[![CI](https://github.com/apimgr/quotes/actions/workflows/ci.yml/badge.svg)](https://github.com/apimgr/quotes/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/apimgr/quotes)](https://github.com/apimgr/quotes/releases) [![License](https://img.shields.io/github/license/apimgr/quotes)](LICENSE.md) [![Documentation](https://readthedocs.org/projects/apimgr-quotes/badge/?version=latest)](https://apimgr-quotes.readthedocs.io/)
+[![CI](https://github.com/apimgr/quotes/actions/workflows/ci.yml/badge.svg)](https://github.com/apimgr/quotes/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/apimgr/quotes)](https://github.com/apimgr/quotes/releases) [![License](https://img.shields.io/github/license/apimgr/quotes)](LICENSE.md) [![Documentation](https://img.shields.io/badge/docs-repository-blue)](https://github.com/apimgr/quotes/tree/main/docs)
 
 ## About
 
@@ -113,7 +113,7 @@ See the [API reference](docs/api.md) for routes, formats, and authentication beh
 
 ## Other
 
-See the [security model](docs/security.md), [integrations guide](docs/integrations.md), and [documentation site](https://apimgr-quotes.readthedocs.io/) for security reporting, service integrations, and additional guides. Third-party content is included only when its source and redistribution rights are documented.
+See the [security model](docs/security.md) and [integrations guide](docs/integrations.md) for security reporting and service integrations. Third-party content is included only when its source and redistribution rights are documented.
 
 ## Development
 

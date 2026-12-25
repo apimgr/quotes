@@ -13,7 +13,7 @@ Do not report a vulnerability in a public issue or pull request. Mirrors should
 direct researchers to the GitHub origin repository.
 
 For a deployed Quotes API instance, use its `/.well-known/security.txt` or
-`/server/contact?security_id=...` security-report flow. The [security guide](https://apimgr-quotes.readthedocs.io/security/)
+`/server/contact?security_id=...` security-report flow. The [security guide](../docs/security.md)
 describes the `/server/security` page and the deployed-service reporting paths.
 
 ## Response and disclosure
